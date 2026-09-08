@@ -45,10 +45,42 @@ struct Args {
     vtx_table: Option<String>,
 }
 
+/// Captures a panic's message + backtrace to both the log system (for
+/// in-app visibility, if the process survives long enough to render it)
+/// and a plain crash.log file (so it's recoverable even if the window
+/// closes/exits before that, or if this is a windowed build with no
+/// attached console to see the default panic output on).
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("<unnamed>");
+        let text = format!("PANIC on thread '{thread_name}': {info}\nbacktrace:\n{backtrace}");
+
+        log::error!("{text}");
+
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("crash.log")
+        {
+            use std::io::Write;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default();
+            let _ = writeln!(f, "==== {} ====\n{text}\n", now.as_secs());
+        }
+
+        default_hook(info);
+    }));
+}
+
 fn main() -> eframe::Result<()> {
     let args = Args::parse();
 
     let logs = logging::init(args.log_level);
+    install_panic_hook();
 
     let mut initial_settings = AppSettings::load();
     if let Some(p) = &args.vtx_port {

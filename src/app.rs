@@ -145,9 +145,13 @@ impl App {
             self.dock_state.set_active_tab(path);
         } else {
             self.dock_state.push_to_focused_leaf(page);
-            if page == Page::Calibration {
-                let _ = self.cmd_tx.send(Command::RefreshCalTable);
-            }
+        }
+        // Every time you navigate to Calibration, not just the first time
+        // the tab is created -- otherwise a refresh that landed while
+        // disconnected (or was missed for any other reason) never gets
+        // retried just by switching tabs away and back.
+        if page == Page::Calibration {
+            let _ = self.cmd_tx.send(Command::RefreshCalTable);
         }
     }
 }

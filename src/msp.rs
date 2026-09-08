@@ -1,4 +1,5 @@
 use anyhow::{bail, Result};
+use log::trace;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,8 @@ pub mod function {
     pub const SET_PACALTABLE: u16 = 0x4801;
     pub const PACALIBRATION: u16 = 0x4802;
     pub const SET_PACALIBRATION: u16 = 0x4803;
+    pub const VTX_POWER_TABLE_LAYOUT: u16 = 0x4804;
+    pub const SET_VTX_POWER_TABLE_LAYOUT: u16 = 0x4805;
     pub const DISPLAYPORT: u16 = 182;
     pub const SET_OSD_CANVAS: u16 = 188;
 }
@@ -144,15 +147,77 @@ pub fn decode_osd_canvas(payload: &[u8]) -> Option<(u8, u8)> {
     Some((payload[0], payload[1]))
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PaCalibration {
     pub idx: u8,
     pub m_w: u16,
-    pub value: [u16; 7],
-    pub detector: [u16; 7],
+    pub value: Vec<u16>,
+    pub detector: Vec<u16>,
     pub ext_pa_enable: bool,
     pub rtc6705_level: u8,
+}
+
+/// VTX-wide power-table layout: how many power levels and calibration
+/// frequency breakpoints are currently active, their max ceilings, the
+/// breakpoints themselves, and the PA's DAC sign (which direction
+/// increases RF output -- needed by the sweep engine, see
+/// `calibration_engine::SweepEngine::new`). Mirrors OpenPixelOSD's
+/// MSP_VTX_POWER_TABLE_LAYOUT reply.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PowerTableLayout {
+    pub schema_version: u8,
+    pub power_level_count: u8,
+    pub power_level_max: u8,
+    pub freq_point_count: u8,
+    pub freq_point_max: u8,
     pub dac_sign_inverted: bool,
+    /// True from the moment a SET_VTX_POWER_TABLE_LAYOUT (or a factory
+    /// reset) is accepted until the firmware finishes writing it to EEPROM
+    /// in the background (see vtx_power_levels.c's deferred flush) -- the
+    /// UI polls this instead of guessing how long a write might take.
+    pub layout_dirty: bool,
+    pub frequencies_mhz: Vec<u16>,
+}
+
+pub fn decode_power_table_layout(payload: &[u8]) -> Result<PowerTableLayout> {
+    if payload.len() < 7 {
+        bail!(
+            "VTX_POWER_TABLE_LAYOUT payload too short: {} bytes",
+            payload.len()
+        );
+    }
+    let freq_point_count = payload[3];
+    let need = 7 + freq_point_count as usize * 2;
+    if payload.len() < need {
+        bail!(
+            "VTX_POWER_TABLE_LAYOUT payload too short for {} frequencies: {} bytes",
+            freq_point_count,
+            payload.len()
+        );
+    }
+    let mut frequencies_mhz = Vec::with_capacity(freq_point_count as usize);
+    for i in 0..freq_point_count as usize {
+        frequencies_mhz.push((payload[7 + i * 2] as u16) | ((payload[8 + i * 2] as u16) << 8));
+    }
+    Ok(PowerTableLayout {
+        schema_version: payload[0],
+        power_level_count: payload[1],
+        power_level_max: payload[2],
+        freq_point_count,
+        freq_point_max: payload[4],
+        dac_sign_inverted: payload[5] != 0,
+        layout_dirty: payload[6] != 0,
+        frequencies_mhz,
+    })
+}
+
+pub fn encode_set_power_table_layout(power_level_count: u8, frequencies_mhz: &[u16]) -> Vec<u8> {
+    let mut p = vec![power_level_count, frequencies_mhz.len() as u8];
+    for f in frequencies_mhz {
+        p.push((f & 0xff) as u8);
+        p.push((f >> 8) as u8);
+    }
+    p
 }
 
 #[derive(Debug, Clone, Default)]
@@ -427,10 +492,19 @@ impl MspLink {
     }
 
     pub fn send_v1(&mut self, cmd: u8, payload: &[u8]) -> Result<()> {
+        // Deliberately no hex payload dump here -- this fires on every
+        // single send, including high-frequency DisplayPort/keepalive
+        // traffic, and formatting a hex slice on every one of those is
+        // real, measurable overhead on the worker thread's hot path.
+        // cmd+length is almost always enough; add the payload back
+        // temporarily if you need to inspect specific bytes.
+        trace!(target: "vtx", "MSP -> v1 cmd=0x{cmd:02x} payload_len={}", payload.len());
         self.send(&build_command_v1(cmd, payload))
     }
 
     pub fn send_v2(&mut self, cmd: u16, payload: Option<&[u8]>) -> Result<()> {
+        trace!(target: "vtx", "MSP -> v2 cmd=0x{cmd:04x} payload_len={}",
+            payload.map(|p| p.len()).unwrap_or(0));
         self.send(&build_command_v2(cmd, payload))
     }
 
@@ -452,6 +526,10 @@ impl MspLink {
             }
             if let Some(frame) = self.try_read_after_dollar(deadline)? {
                 self.rx_count += 1;
+                // No hex payload dump -- see send_v1()'s doc comment on why.
+                trace!(target: "vtx", "MSP <- {} type={} function=0x{:04x} payload_len={}",
+                    if frame.is_v2 { "v2" } else { "v1" }, frame.msp_type as char,
+                    frame.function, frame.payload.len());
                 return Ok(Some(frame));
             }
         }
@@ -518,6 +596,7 @@ impl MspLink {
             None => return Ok(None),
         };
         if recv_crc != crc {
+            trace!(target: "vtx", "MSP <- v2 CRC mismatch: function=0x{function:04x} payload_len={size} got=0x{recv_crc:02x} expected=0x{crc:02x}");
             return Ok(None);
         }
 
@@ -559,7 +638,9 @@ impl MspLink {
         };
         let mut frame_bytes = vec![size as u8, cmd];
         frame_bytes.extend_from_slice(&payload);
-        if checksum_v1(&frame_bytes) != recv_csum {
+        let expected_csum = checksum_v1(&frame_bytes);
+        if expected_csum != recv_csum {
+            trace!(target: "vtx", "MSP <- v1 checksum mismatch: cmd=0x{cmd:02x} payload_len={size} got=0x{recv_csum:02x} expected=0x{expected_csum:02x}");
             return Ok(None);
         }
 
@@ -572,42 +653,61 @@ impl MspLink {
     }
 }
 
+/// Decodes a PACALTABLE/SET_PACALTABLE entry for one power level. Payload:
+///   [0] idx, [1-2] mW, [3] ext_pa_enable, [4] rtc6705_level,
+///   [5] freq_point_count, [6..] calibration[freq_point_count] (u16 LE
+///   each), [..] detector[freq_point_count] (u16 LE each). There's no
+///   idx==0 frequency-breakpoint row any more -- see
+///   `decode_power_table_layout` for that.
 pub fn decode_pa_calibration(payload: &[u8]) -> Result<PaCalibration> {
-    if payload.len() < 31 {
+    if payload.len() < 6 {
         bail!("PACALTABLE payload too short: {} bytes", payload.len());
     }
-    let mut entry = PaCalibration {
+    let freq_point_count = payload[5] as usize;
+    let need = 6 + freq_point_count * 2;
+    if payload.len() < need {
+        bail!(
+            "PACALTABLE payload too short for {} frequencies: {} bytes",
+            freq_point_count,
+            payload.len()
+        );
+    }
+    let mut value = Vec::with_capacity(freq_point_count);
+    for i in 0..freq_point_count {
+        value.push((payload[6 + i * 2] as u16) | ((payload[7 + i * 2] as u16) << 8));
+    }
+    let mut detector = Vec::new();
+    if payload.len() >= need + freq_point_count * 2 {
+        let det_off = need;
+        for i in 0..freq_point_count {
+            detector.push(
+                (payload[det_off + i * 2] as u16) | ((payload[det_off + i * 2 + 1] as u16) << 8),
+            );
+        }
+    }
+    Ok(PaCalibration {
         idx: payload[0],
         m_w: (payload[1] as u16) | ((payload[2] as u16) << 8),
-        ..Default::default()
-    };
-    for i in 0..7 {
-        entry.value[i] = (payload[3 + i * 2] as u16) | ((payload[4 + i * 2] as u16) << 8);
-    }
-    for i in 0..7 {
-        entry.detector[i] = (payload[17 + i * 2] as u16) | ((payload[18 + i * 2] as u16) << 8);
-    }
-    if payload.len() >= 33 {
-        if entry.idx == 0 {
-            entry.dac_sign_inverted = payload[31] != 0;
-        } else {
-            entry.ext_pa_enable = payload[31] != 0;
-        }
-        entry.rtc6705_level = payload[32];
-    }
-    Ok(entry)
+        ext_pa_enable: payload[3] != 0,
+        rtc6705_level: payload[4],
+        value,
+        detector,
+    })
 }
 
 pub fn encode_pa_calibration(entry: &PaCalibration) -> Vec<u8> {
-    let mut p = Vec::with_capacity(31);
+    let mut p = Vec::with_capacity(6 + entry.value.len() * 2 + entry.detector.len() * 2);
     p.push(entry.idx);
     p.push((entry.m_w & 0xff) as u8);
     p.push((entry.m_w >> 8) as u8);
-    for v in entry.value {
+    p.push(if entry.ext_pa_enable { 1 } else { 0 });
+    p.push(entry.rtc6705_level);
+    p.push(entry.value.len() as u8);
+    for v in &entry.value {
         p.push((v & 0xff) as u8);
         p.push((v >> 8) as u8);
     }
-    for v in entry.detector {
+    for v in &entry.detector {
         p.push((v & 0xff) as u8);
         p.push((v >> 8) as u8);
     }

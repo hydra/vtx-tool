@@ -56,6 +56,7 @@ pub struct VtxState {
     pub status: Option<VtxStatus>,
     pub config: Option<msp::VtxConfig>,
     pub pa_table: Vec<msp::PaCalibration>,
+    pub power_table_layout: Option<msp::PowerTableLayout>,
     pub pa_temp_history: VecDeque<(f64, f32)>,
     pub mcu_temp_history: VecDeque<(f64, f32)>,
 }
@@ -69,6 +70,7 @@ impl Default for VtxState {
             status: None,
             config: None,
             pa_table: Vec::new(),
+            power_table_layout: None,
             pa_temp_history: VecDeque::new(),
             mcu_temp_history: VecDeque::new(),
         }

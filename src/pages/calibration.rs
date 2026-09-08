@@ -5,7 +5,7 @@ use crate::msp;
 use crate::power_meter::{nearest_band, FrequencyCapability};
 use crate::settings::AppSettings;
 use crate::state::SharedHandles;
-use crate::worker::{Command, SharedSweep, HISTORY_WINDOW_SECS};
+use crate::worker::{Command, LevelOverride, SharedSweep, HISTORY_WINDOW_SECS};
 use eframe::egui;
 use egui::SliderClamping;
 use egui_plot::{AxisHints, HPlacement, Legend, Line, Plot, PlotPoints};
@@ -47,6 +47,31 @@ pub struct CalibrationPageState {
     plot_reset_requested: bool,
     pending_skip_count: u32,
     skip_debounce_until: Option<Instant>,
+    // The layout last used to populate power_level_count_edit/frequencies_edit
+    // below -- re-synced from shared.vtx.power_table_layout whenever that
+    // changes (a fresh Refresh, Apply, or Erase), so those two fields always
+    // reflect what the VTX actually reported, never a client-side guess.
+    last_synced_layout: Option<msp::PowerTableLayout>,
+    power_level_count_edit: u8,
+    frequencies_edit: Vec<u16>,
+    // Frequencies popped off frequencies_edit by a shrink, in the order
+    // removed (highest position first) -- a grow pops them back in the
+    // same order, so a shrink-then-grow round-trip restores exactly what
+    // was there, matching vtx_table.rs's resize_bands()/resize_power_levels().
+    removed_frequencies: Vec<u16>,
+    // Same pattern, for the calibration table's editable per-level fields
+    // (mW/Boost/RTC6705): a persistent local buffer the table edits
+    // in-place, re-synced from shared.vtx.pa_table only when THAT changes
+    // (never when the buffer itself differs from it -- that's the whole
+    // point of a pending edit) and sent to the VTX only on "Apply Layout".
+    // Editing purely locally, with no network call per keystroke/drag
+    // frame, is what makes dragging a slider here behave like dragging a
+    // slider anywhere else in this app.
+    last_synced_pa_table: Vec<msp::PaCalibration>,
+    entries_edit: Vec<msp::PaCalibration>,
+    // Levels popped off entries_edit by a shrink, restored (in reverse
+    // order) by a subsequent grow -- see removed_frequencies above.
+    removed_levels: Vec<msp::PaCalibration>,
 }
 
 impl Default for CalibrationPageState {
@@ -59,7 +84,146 @@ impl Default for CalibrationPageState {
             plot_reset_requested: false,
             pending_skip_count: 0,
             skip_debounce_until: None,
+            last_synced_layout: None,
+            power_level_count_edit: 1,
+            frequencies_edit: Vec::new(),
+            removed_frequencies: Vec::new(),
+            last_synced_pa_table: Vec::new(),
+            entries_edit: Vec::new(),
+            removed_levels: Vec::new(),
         }
+    }
+}
+
+/// True if any of the fields editable in the calibration table (mW,
+/// Boost, RTC6705) differ between the local edit buffer and what the VTX
+/// last reported for that level. Deliberately ignores calibration[]/
+/// detector[] (value/detector) -- those are sweep-produced, read-only in
+/// this table, and always mirror the VTX anyway.
+fn level_fields_changed(edited: &msp::PaCalibration, orig: &msp::PaCalibration) -> bool {
+    edited.m_w != orig.m_w
+        || edited.ext_pa_enable != orig.ext_pa_enable
+        || edited.rtc6705_level != orig.rtc6705_level
+}
+
+/// Builds the per-level overrides to reapply after a layout change resets
+/// the VTX's calibration data on Apply. `source` is the ground truth of
+/// what (mW, frequency) pairing each cell was actually captured under --
+/// page.last_synced_pa_table, positionally aligned to `old_freqs` (i.e.
+/// page.last_synced_layout's frequency list) -- deliberately NOT
+/// page.entries_edit, whose mW fields may already hold local, not-yet-sent
+/// edits by the time this runs (editing a level's mW must not disturb
+/// which cells its *existing* calibration data is keyed under). `destination`
+/// (page.entries_edit) then decides where each cell lands: for every
+/// destination level, a cell survives into `new_freqs` if a source level was
+/// once calibrated at that level's *current* mW and that same frequency,
+/// wherever it now sits; everything else is left for the firmware's own
+/// reset default.
+fn build_level_overrides(
+    source: &[msp::PaCalibration],
+    old_freqs: &[u16],
+    destination: &[msp::PaCalibration],
+    new_freqs: &[u16],
+) -> Vec<LevelOverride> {
+    let mut cells: HashMap<(u16, u16), (u16, u16)> = HashMap::new();
+    for entry in source {
+        for (i, &freq) in old_freqs.iter().enumerate() {
+            if let (Some(&value_mv), Some(&detector_mv)) =
+                (entry.value.get(i), entry.detector.get(i))
+            {
+                cells.insert((entry.m_w, freq), (value_mv, detector_mv));
+            }
+        }
+    }
+    destination
+        .iter()
+        .map(|entry| LevelOverride {
+            idx: entry.idx,
+            m_w: entry.m_w,
+            ext_pa_enable: entry.ext_pa_enable,
+            rtc6705_level: entry.rtc6705_level,
+            cells: new_freqs
+                .iter()
+                .map(|freq| cells.get(&(entry.m_w, *freq)).copied())
+                .collect(),
+        })
+        .collect()
+}
+
+/// Merges one `LevelOverride` onto `fallback` (that same level's last-
+/// confirmed VTX state) to produce the full entry to send when no layout
+/// change -- and so no firmware-side reset -- is involved: cells with a
+/// match take the overridden (relocated) value/detector, everything else
+/// keeps `fallback`'s own, i.e. is left untouched.
+fn apply_level_override(ov: &LevelOverride, fallback: &msp::PaCalibration) -> msp::PaCalibration {
+    let mut value = fallback.value.clone();
+    let mut detector = fallback.detector.clone();
+    for (i, cell) in ov.cells.iter().enumerate() {
+        if let Some((value_mv, detector_mv)) = cell {
+            if let Some(v) = value.get_mut(i) {
+                *v = *value_mv;
+            }
+            if let Some(d) = detector.get_mut(i) {
+                *d = *detector_mv;
+            }
+        }
+    }
+    msp::PaCalibration {
+        idx: ov.idx,
+        m_w: ov.m_w,
+        value,
+        detector,
+        ext_pa_enable: ov.ext_pa_enable,
+        rtc6705_level: ov.rtc6705_level,
+    }
+}
+
+/// Grows/shrinks the calibration-frequency editor list to `target` entries,
+/// same shrink-to-stack/grow-from-stack pattern as vtx_table.rs's
+/// resize_bands()/resize_power_levels(): a shrink pushes the removed
+/// frequencies onto `removed`, and a grow pops them back first -- so a
+/// shrink-then-grow round-trip loses nothing. Only once `removed` is
+/// exhausted does a grow fall back to synthesizing a new default, 50MHz
+/// above the last one (matching the ImmersionRC V2 meter's own point
+/// spacing), clamped to the valid 5600-6000 MHz range.
+fn resize_frequencies(freqs: &mut Vec<u16>, target: usize, removed: &mut Vec<u16>) {
+    while freqs.len() > target {
+        if let Some(f) = freqs.pop() {
+            removed.push(f);
+        }
+    }
+    while freqs.len() < target {
+        let next = removed
+            .pop()
+            .unwrap_or_else(|| freqs.last().map(|&f| (f + 50).min(6000)).unwrap_or(5800));
+        freqs.push(next);
+    }
+}
+
+/// Grows/shrinks the calibration table's editor list to `target` levels,
+/// same shrink-to-stack/grow-from-stack pattern as resize_frequencies()
+/// above. A newly-grown level with nothing to restore starts uncalibrated
+/// (mW=0, all-zero calibration/detector data sized to `freq_point_count`),
+/// same as a level the VTX itself has never seen calibration data for.
+fn resize_levels(
+    entries: &mut Vec<msp::PaCalibration>,
+    target: usize,
+    removed: &mut Vec<msp::PaCalibration>,
+    freq_point_count: usize,
+) {
+    while entries.len() > target {
+        if let Some(e) = entries.pop() {
+            removed.push(e);
+        }
+    }
+    while entries.len() < target {
+        let mut entry = removed.pop().unwrap_or_else(|| msp::PaCalibration {
+            value: vec![0; freq_point_count],
+            detector: vec![0; freq_point_count],
+            ..Default::default()
+        });
+        entry.idx = entries.len() as u8 + 1;
+        entries.push(entry);
     }
 }
 
@@ -92,21 +256,39 @@ fn colored_cell(ui: &mut egui::Ui, text: String, status: CellStatus) {
     ui.centered_and_justified(|ui| ui.label(text));
 }
 
-const COL_WIDTHS: [f32; 21] = [
-    24.0, 28.0, 40.0, 55.0, 55.0, 55.0, 55.0, 55.0, 55.0, 55.0, 55.0, 55.0, 55.0, 55.0, 55.0, 55.0,
-    55.0, 45.0, 65.0, 70.0, 160.0,
-];
+// Fixed prefix (checkbox, idx, mW) + 2*freq_point_count calibration/detector
+// columns + fixed suffix (Boost, RTC6705, Limit, Status) -- see col_widths().
+const FIXED_PREFIX_WIDTHS: [f32; 3] = [24.0, 28.0, 55.0];
+const FREQ_COL_WIDTH: f32 = 55.0;
+const FIXED_SUFFIX_WIDTHS: [f32; 4] = [45.0, 65.0, 70.0, 160.0];
+
+fn col_widths(freq_point_count: usize) -> Vec<f32> {
+    FIXED_PREFIX_WIDTHS
+        .iter()
+        .copied()
+        .chain(std::iter::repeat(FREQ_COL_WIDTH).take(freq_point_count * 2))
+        .chain(FIXED_SUFFIX_WIDTHS.iter().copied())
+        .collect()
+}
+
 const GROUP_ROW_HEIGHT: f32 = 18.0;
 const HEADER_ROW_HEIGHT: f32 = 18.0;
 const DATA_ROW_HEIGHT: f32 = 20.0;
 
 struct PaTableDelegate<'a> {
-    entries: Vec<msp::PaCalibration>,
-    frequencies: [u16; 7],
+    // A mutable borrow of the page's persistent edit buffer, not an owned
+    // clone -- so an in-progress drag's value survives from one frame to
+    // the next instead of being reset by a fresh clone of shared.vtx.pa_table
+    // every frame (which would happen before the drag is ever sent
+    // anywhere, since edits are no longer pushed out per-frame or even
+    // per-commit -- see level_fields_changed() and the "Apply Layout"
+    // button in show()).
+    entries: &'a mut Vec<msp::PaCalibration>,
+    frequencies: Vec<u16>,
     checked: &'a mut HashMap<u8, bool>,
     sweep_active: bool,
-    cal_status: Vec<[CellStatus; 7]>,
-    det_status: Vec<[CellStatus; 7]>,
+    cal_status: Vec<Vec<CellStatus>>,
+    det_status: Vec<Vec<CellStatus>>,
     level_status: Vec<Option<LevelStatus>>,
     limits: Vec<Option<i32>>,
     current: Option<calibration_engine::CurrentStep>,
@@ -114,17 +296,22 @@ struct PaTableDelegate<'a> {
 }
 
 impl PaTableDelegate<'_> {
+    fn num_freq(&self) -> usize {
+        self.frequencies.len()
+    }
+
     fn column_label(&self, col: usize) -> String {
+        let n = self.num_freq();
         match col {
             0 => String::new(),
             1 => "idx".to_string(),
             2 => "mW".to_string(),
-            3..=9 => self.frequencies[col - 3].to_string(),
-            10..=16 => self.frequencies[col - 10].to_string(),
-            17 => "Boost".to_string(),
-            18 => "RTC6705".to_string(),
-            19 => "Limit (mV)".to_string(),
-            20 => "Status".to_string(),
+            c if c >= 3 && c < 3 + n => self.frequencies[c - 3].to_string(),
+            c if c >= 3 + n && c < 3 + 2 * n => self.frequencies[c - 3 - n].to_string(),
+            c if c == 3 + 2 * n => "Boost".to_string(),
+            c if c == 4 + 2 * n => "RTC6705".to_string(),
+            c if c == 5 + 2 * n => "Limit (mV)".to_string(),
+            c if c == 6 + 2 * n => "Status".to_string(),
             _ => String::new(),
         }
     }
@@ -166,7 +353,8 @@ impl egui_table::TableDelegate for PaTableDelegate<'_> {
         let egui_table::CellInfo { row_nr, col_nr, .. } = *cell_info;
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
         let row_nr = row_nr as usize;
-        let Some(entry) = self.entries.get(row_nr) else {
+        let n = self.num_freq();
+        let Some(entry) = self.entries.get_mut(row_nr) else {
             return;
         };
 
@@ -179,44 +367,59 @@ impl egui_table::TableDelegate for PaTableDelegate<'_> {
                 ui.label(entry.idx.to_string());
             }
             2 => {
-                ui.label(entry.m_w.to_string());
+                ui.add_enabled(
+                    !self.sweep_active,
+                    egui::DragValue::new(&mut entry.m_w).suffix(" mW"),
+                );
             }
-            3..=9 => {
-                let i = col_nr - 3;
+            c if c >= 3 && c < 3 + n => {
+                let i = c - 3;
                 let text = self
                     .current
                     .as_ref()
                     .filter(|cs| cs.level == entry.idx && cs.freq_idx == i)
                     .and_then(|cs| cs.vbias_mv)
                     .map(|v| v.to_string())
-                    .unwrap_or_else(|| entry.value[i].to_string());
+                    .unwrap_or_else(|| entry.value.get(i).copied().unwrap_or(0).to_string());
                 colored_cell(ui, text, self.cal_status[row_nr][i]);
             }
-            10..=16 => {
-                let i = col_nr - 10;
+            c if c >= 3 + n && c < 3 + 2 * n => {
+                let i = c - 3 - n;
                 let text = self
                     .current
                     .as_ref()
                     .filter(|cs| cs.level == entry.idx && cs.freq_idx == i)
                     .and_then(|cs| cs.detector_mv)
                     .map(|v| v.to_string())
-                    .unwrap_or_else(|| entry.detector[i].to_string());
+                    .unwrap_or_else(|| entry.detector.get(i).copied().unwrap_or(0).to_string());
                 colored_cell(ui, text, self.det_status[row_nr][i]);
             }
-            17 => {
-                ui.label(if entry.ext_pa_enable { "Yes" } else { "No" });
+            c if c == 3 + 2 * n => {
+                ui.add_enabled(
+                    !self.sweep_active,
+                    egui::Checkbox::new(&mut entry.ext_pa_enable, ""),
+                );
             }
-            18 => {
-                ui.label(entry.rtc6705_level.to_string());
+            c if c == 4 + 2 * n => {
+                let mut level = entry.rtc6705_level as i32;
+                if ui
+                    .add_enabled(
+                        !self.sweep_active,
+                        egui::DragValue::new(&mut level).range(0..=3),
+                    )
+                    .changed()
+                {
+                    entry.rtc6705_level = level as u8;
+                }
             }
-            19 => {
+            c if c == 5 + 2 * n => {
                 ui.label(
                     self.limits[row_nr]
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| "-".to_string()),
                 );
             }
-            20 => {
+            c if c == 6 + 2 * n => {
                 ui.label(status_text(self.level_status[row_nr].as_ref()));
             }
             _ => {}
@@ -495,101 +698,308 @@ pub fn show(
     }
 
     let pa_table = shared.vtx.lock().unwrap().pa_table.clone();
-    let frequencies: [u16; 7] = pa_table
-        .iter()
-        .find(|e| e.idx == 0)
-        .map(|e| e.value)
-        .unwrap_or([0; 7]);
-    let entries: Vec<msp::PaCalibration> = pa_table.iter().filter(|e| e.idx > 0).cloned().collect();
+    let layout = shared.vtx.lock().unwrap().power_table_layout.clone();
+    // Re-sync from whatever the VTX last reported, every time it changes --
+    // there is no client-side default for the layout, only what's actually
+    // been read (via Refresh/Apply/Erase, see worker.rs). This also means a
+    // fresh read always overwrites any not-yet-applied local edit.
+    if layout != page.last_synced_layout {
+        match &layout {
+            Some(l) => {
+                page.power_level_count_edit = l.power_level_count;
+                page.frequencies_edit = l.frequencies_mhz.clone();
+            }
+            // Cleared ahead of a fresh Refresh (see Command::RefreshCalTable
+            // in worker.rs) -- nothing confirmed yet, so nothing local to
+            // retain either.
+            None => {
+                page.power_level_count_edit = 1;
+                page.frequencies_edit.clear();
+                page.removed_frequencies.clear();
+            }
+        }
+        page.last_synced_layout = layout.clone();
+    }
+    // Same re-sync-on-change pattern for the calibration table's editable
+    // per-level fields (mW/Boost/RTC6705) -- see entries_edit's own doc
+    // comment on CalibrationPageState.
+    if pa_table != page.last_synced_pa_table {
+        page.entries_edit = pa_table.clone();
+        if pa_table.is_empty() {
+            page.removed_levels.clear();
+        }
+        page.last_synced_pa_table = pa_table.clone();
+    }
 
-    let mut cal_status = Vec::with_capacity(entries.len());
-    let mut det_status = Vec::with_capacity(entries.len());
-    let mut level_status = Vec::with_capacity(entries.len());
-    let mut limits = Vec::with_capacity(entries.len());
-    let mut current = None;
-    {
-        let g = sweep.lock().unwrap();
-        current = g.as_ref().and_then(|e| e.current_step());
-        for entry in &entries {
-            let cal: [CellStatus; 7] = std::array::from_fn(|i| {
-                if let Some(cur) = &current {
-                    if cur.cal_is_current && cur.level == entry.idx && cur.freq_idx == i {
-                        return CellStatus::Current;
-                    }
-                }
-                g.as_ref()
-                    .and_then(|e| e.cal_cell_status.get(&(entry.idx, i)).copied())
-                    .unwrap_or(CellStatus::Default)
-            });
-            let det: [CellStatus; 7] = std::array::from_fn(|i| {
-                if let Some(cur) = &current {
-                    if cur.det_is_current && cur.level == entry.idx && cur.freq_idx == i {
-                        return CellStatus::Current;
-                    }
-                }
-                g.as_ref()
-                    .and_then(|e| e.det_cell_status.get(&(entry.idx, i)).copied())
-                    .unwrap_or(CellStatus::Default)
-            });
-            cal_status.push(cal);
-            det_status.push(det);
-            level_status.push(
-                g.as_ref()
-                    .and_then(|e| e.per_level_status.get(&entry.idx).cloned()),
+    let mut sorted_freqs = page.frequencies_edit.clone();
+    sorted_freqs.sort_unstable();
+    let has_duplicate_freqs = sorted_freqs.windows(2).any(|w| w[0] == w[1]);
+    let layout_changed = layout.as_ref().is_some_and(|l| {
+        l.power_level_count != page.power_level_count_edit || l.frequencies_mhz != sorted_freqs
+    });
+    let any_level_changed = page
+        .entries_edit
+        .iter()
+        .zip(pa_table.iter())
+        .any(|(edited, orig)| level_fields_changed(edited, orig));
+    let has_pending_changes = layout_changed || any_level_changed;
+    let can_apply = !sweep_active
+        && layout.is_some()
+        && !sorted_freqs.is_empty()
+        && !has_duplicate_freqs
+        && has_pending_changes;
+
+    match &layout {
+        None => {
+            ui.label(
+                egui::RichText::new(
+                    "Power levels / calibration points: not yet read -- click Refresh below.",
+                )
+                .weak()
+                .italics(),
             );
-            limits.push(
-                g.as_ref()
-                    .and_then(|e| e.hard_limits.get(&entry.idx).copied()),
-            );
+        }
+        Some(l) => {
+            ui.horizontal(|ui| {
+                ui.label("Power Levels");
+                if ui
+                    .add_enabled(
+                        !sweep_active,
+                        egui::DragValue::new(&mut page.power_level_count_edit)
+                            .range(1..=l.power_level_max),
+                    )
+                    .changed()
+                {
+                    resize_levels(
+                        &mut page.entries_edit,
+                        page.power_level_count_edit as usize,
+                        &mut page.removed_levels,
+                        page.frequencies_edit.len(),
+                    );
+                }
+
+                ui.add_space(20.0);
+
+                ui.label("Calibration points");
+                let mut num_freq = page.frequencies_edit.len() as u8;
+                if ui
+                    .add_enabled(
+                        !sweep_active,
+                        egui::DragValue::new(&mut num_freq).range(1..=l.freq_point_max),
+                    )
+                    .changed()
+                {
+                    resize_frequencies(
+                        &mut page.frequencies_edit,
+                        num_freq as usize,
+                        &mut page.removed_frequencies,
+                    );
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("Frequencies:");
+                for freq in &mut page.frequencies_edit {
+                    ui.add_enabled(
+                        !sweep_active,
+                        egui::DragValue::new(freq).range(5600..=6000).suffix(" MHz"),
+                    );
+                }
+            });
         }
     }
 
-    let mut delegate = PaTableDelegate {
-        entries,
-        frequencies,
-        checked: &mut page.checked,
-        sweep_active,
-        cal_status,
-        det_status,
-        level_status,
-        limits,
-        current,
-        row_height: DATA_ROW_HEIGHT,
-    };
+    ui.separator();
 
-    let columns: Vec<egui_table::Column> = COL_WIDTHS
-        .iter()
-        .enumerate()
-        .map(|(index, &w)| {
-            let last = index == COL_WIDTHS.len() - 1;
+    // Driven by the live edit buffer, not the last-confirmed layout -- so
+    // the table's column count and header frequencies update immediately
+    // as the user changes the calibration point count or drags a
+    // frequency value, same as the row count does for power levels.
+    let frequencies: Vec<u16> = page.frequencies_edit.clone();
+    let n = frequencies.len();
+    if n == 0 {
+        // Nothing to show yet, and egui_table's grouped header can't
+        // represent a zero-width group (see col_widths()/the `groups`
+        // list below, which would otherwise include e.g. `3..3`) --
+        // don't construct the table at all rather than feed it a
+        // degenerate layout.
+        ui.label(
+            egui::RichText::new(
+                "Calibration table: waiting for power table layout -- click Refresh below.",
+            )
+            .weak()
+            .italics(),
+        );
+    } else {
+        let mut cal_status = Vec::with_capacity(page.entries_edit.len());
+        let mut det_status = Vec::with_capacity(page.entries_edit.len());
+        let mut level_status = Vec::with_capacity(page.entries_edit.len());
+        let mut limits = Vec::with_capacity(page.entries_edit.len());
+        let mut current = None;
+        {
+            let g = sweep.lock().unwrap();
+            current = g.as_ref().and_then(|e| e.current_step());
+            for entry in &page.entries_edit {
+                let cal: Vec<CellStatus> = (0..n)
+                    .map(|i| {
+                        if let Some(cur) = &current {
+                            if cur.cal_is_current && cur.level == entry.idx && cur.freq_idx == i {
+                                return CellStatus::Current;
+                            }
+                        }
+                        g.as_ref()
+                            .and_then(|e| e.cal_cell_status.get(&(entry.idx, i)).copied())
+                            .unwrap_or(CellStatus::Default)
+                    })
+                    .collect();
+                let det: Vec<CellStatus> = (0..n)
+                    .map(|i| {
+                        if let Some(cur) = &current {
+                            if cur.det_is_current && cur.level == entry.idx && cur.freq_idx == i {
+                                return CellStatus::Current;
+                            }
+                        }
+                        g.as_ref()
+                            .and_then(|e| e.det_cell_status.get(&(entry.idx, i)).copied())
+                            .unwrap_or(CellStatus::Default)
+                    })
+                    .collect();
+                cal_status.push(cal);
+                det_status.push(det);
+                level_status.push(
+                    g.as_ref()
+                        .and_then(|e| e.per_level_status.get(&entry.idx).cloned()),
+                );
+                limits.push(
+                    g.as_ref()
+                        .and_then(|e| e.hard_limits.get(&entry.idx).copied()),
+                );
+            }
+        }
 
-            let range = if last { w..=(w * 4.0) } else { w..=w };
+        let mut delegate = PaTableDelegate {
+            entries: &mut page.entries_edit,
+            frequencies,
+            checked: &mut page.checked,
+            sweep_active,
+            cal_status,
+            det_status,
+            level_status,
+            limits,
+            current,
+            row_height: DATA_ROW_HEIGHT,
+        };
 
-            egui_table::Column::new(w).resizable(false).range(range)
-        })
-        .collect();
-    let num_rows = delegate.entries.len() as f32;
-    let table_height = GROUP_ROW_HEIGHT + HEADER_ROW_HEIGHT + num_rows * DATA_ROW_HEIGHT + 4.0;
-    ui.allocate_ui(egui::vec2(ui.available_width(), table_height), |ui| {
-        egui_table::Table::new()
-            .id_salt("pa_table")
-            .auto_size_mode(AutoSizeMode::Always)
-            .num_rows(delegate.entries.len() as u64)
-            .columns(columns)
-            .num_sticky_cols(0)
-            .headers([
-                egui_table::HeaderRow {
-                    height: GROUP_ROW_HEIGHT,
-                    groups: vec![0..3, 3..10, 10..17, 17..21],
-                },
-                egui_table::HeaderRow::new(HEADER_ROW_HEIGHT),
-            ])
-            .show(ui, &mut delegate);
-    });
+        let widths = col_widths(n);
+        let last_idx = widths.len() - 1;
+        let columns: Vec<egui_table::Column> = widths
+            .iter()
+            .enumerate()
+            .map(|(index, &w)| {
+                let last = index == last_idx;
 
-    if ui.button("Refresh").clicked() {
-        let _ = cmd_tx.send(Command::RefreshCalTable);
+                let range = if last { w..=(w * 4.0) } else { w..=w };
+
+                egui_table::Column::new(w).resizable(false).range(range)
+            })
+            .collect();
+        let num_rows = delegate.entries.len() as f32;
+        let table_height = GROUP_ROW_HEIGHT + HEADER_ROW_HEIGHT + num_rows * DATA_ROW_HEIGHT + 4.0;
+        ui.allocate_ui(egui::vec2(ui.available_width(), table_height), |ui| {
+            egui_table::Table::new()
+                .id_salt("pa_table")
+                .auto_size_mode(AutoSizeMode::Always)
+                .num_rows(delegate.entries.len() as u64)
+                .columns(columns)
+                .num_sticky_cols(0)
+                .headers([
+                    egui_table::HeaderRow {
+                        height: GROUP_ROW_HEIGHT,
+                        groups: vec![0..3, 3..3 + n, 3 + n..3 + 2 * n, 3 + 2 * n..7 + 2 * n],
+                    },
+                    egui_table::HeaderRow::new(HEADER_ROW_HEIGHT),
+                ])
+                .show(ui, &mut delegate);
+        });
     }
+
+    ui.horizontal(|ui| {
+        if ui.button("Refresh").clicked() {
+            let _ = cmd_tx.send(Command::RefreshCalTable);
+        }
+
+        if ui
+            .add_enabled(can_apply, egui::Button::new("Apply Layout"))
+            .on_hover_text(
+                "Sends any pending power-level-count/frequency change together \
+                 with any pending per-level mW/Boost/RTC6705 edit. Changing the \
+                 power levels/frequencies resets every level's calibration data \
+                 on the VTX, but any cell whose mW/frequency pairing still \
+                 exists afterward is carried over automatically.",
+            )
+            .clicked()
+        {
+            // old_freqs is what last_synced_pa_table's value/detector
+            // arrays are positionally aligned to (the last-confirmed
+            // layout) -- see build_level_overrides(). Used whether or not
+            // the layout itself changed: an mW edit (even just two levels
+            // swapping mW) must still relocate calibration data to
+            // whichever level now carries that mW, same as a layout
+            // change does.
+            let old_freqs = page
+                .last_synced_layout
+                .as_ref()
+                .map(|l| l.frequencies_mhz.clone())
+                .unwrap_or_default();
+            let level_overrides = build_level_overrides(
+                &page.last_synced_pa_table,
+                &old_freqs,
+                &page.entries_edit,
+                &sorted_freqs,
+            );
+            if layout_changed {
+                // A layout change resets every level's calibration data on
+                // the VTX (stale data from a different frequency set would
+                // be actively wrong), so the worker reapplies these
+                // overrides itself *after* that reset lands -- sending them
+                // from here, ahead of the reset, would just have them
+                // clobbered by it.
+                let _ = cmd_tx.send(Command::SetPowerTableLayout {
+                    power_level_count: page.power_level_count_edit,
+                    frequencies_mhz: sorted_freqs.clone(),
+                    level_overrides,
+                });
+            } else {
+                // No reset in flight -- apply each override directly on
+                // top of what the VTX currently holds for that level, and
+                // only send levels that actually end up different.
+                for ov in &level_overrides {
+                    let Some(current) = page.last_synced_pa_table.iter().find(|e| e.idx == ov.idx)
+                    else {
+                        continue;
+                    };
+                    let merged = apply_level_override(ov, current);
+                    if merged != *current {
+                        let _ = cmd_tx.send(Command::SetLevelFields(merged));
+                    }
+                }
+            }
+        }
+
+        // Three states, in priority order: a pending edit beats the VTX's
+        // own dirty flag, which beats "all settled". No timeout anywhere
+        // in this -- layout_dirty is polled (see worker.rs) until the
+        // firmware itself reports the deferred EEPROM write has landed.
+        if let Some(l) = &layout {
+            if has_pending_changes {
+                ui.colored_label(egui::Color32::YELLOW, "Layout changes pending");
+            } else if l.layout_dirty {
+                ui.colored_label(egui::Color32::YELLOW, "EEPROM write in progress...");
+            } else {
+                ui.colored_label(egui::Color32::GREEN, "Layout saved");
+            }
+        }
+    });
 
     ui.separator();
 

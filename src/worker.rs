@@ -17,6 +17,21 @@ pub const VTX_STATUS_QUERY_INTERVAL: Duration = Duration::from_millis(250);
 
 pub type SharedSweep = Arc<Mutex<Option<SweepEngine>>>;
 
+/// The mW/Boost/RTC6705 fields plus a sparse set of calibration cells to
+/// reapply to one level once a layout set has landed and reset the VTX's
+/// calibration data. `cells` is aligned to the newly-set frequency list;
+/// `Some((value_mv, detector_mv))` at index `i` preserves that cell
+/// (its (mW, frequency) pairing also existed in the last-calibrated
+/// state -- a completed sweep not yet sent, or the VTX's last confirmed
+/// table), `None` leaves the firmware's own post-reset default standing.
+pub struct LevelOverride {
+    pub idx: u8,
+    pub m_w: u16,
+    pub ext_pa_enable: bool,
+    pub rtc6705_level: u8,
+    pub cells: Vec<Option<(u16, u16)>>,
+}
+
 const READY_WINDOW: Duration = Duration::from_millis(500);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -55,6 +70,12 @@ pub enum Command {
     },
     SendCalTableToVtx,
     EraseCalibration,
+    SetPowerTableLayout {
+        power_level_count: u8,
+        frequencies_mhz: Vec<u16>,
+        level_overrides: Vec<LevelOverride>,
+    },
+    SetLevelFields(msp::PaCalibration),
 }
 
 pub fn spawn(
@@ -79,6 +100,8 @@ pub fn spawn(
         let mut vtx_last_reconnect_attempt = Instant::now();
         let mut meter_last_reconnect_attempt = Instant::now();
         let mut last_status_query = Instant::now();
+        let mut last_layout_poll = Instant::now();
+        const LAYOUT_POLL_INTERVAL: Duration = Duration::from_millis(200);
         let mut last_txrx_log = Instant::now();
         const TXRX_LOG_INTERVAL: Duration = Duration::from_secs(5);
         let mut displayport_queue: VecDeque<Vec<u8>> = VecDeque::new();
@@ -234,16 +257,32 @@ pub fn spawn(
 
                     Command::RefreshCalTable => {
                         if let Some(link) = vtx.as_mut() {
-                            match read_pa_table(link) {
-                                Ok(table) => {
-                                    debug!(target: "vtx", "PA table refreshed: {} entries", table.len());
-                                    shared.vtx.lock().unwrap().pa_table = table;
+                            // Clear before reading, not after: any stale
+                            // layout/table state must never linger visible
+                            // (or get merged with) whatever the VTX reports
+                            // next -- see the UI's re-sync-on-change, which
+                            // clears its own local edit buffers in step with
+                            // this becoming None/empty.
+                            {
+                                let mut vtx_state = shared.vtx.lock().unwrap();
+                                vtx_state.power_table_layout = None;
+                                vtx_state.pa_table = Vec::new();
+                            }
+                            ctx.request_repaint();
+                            match refresh_power_table(link) {
+                                Ok((layout, table)) => {
+                                    debug!(target: "vtx", "power table refreshed: {} levels, {} freq points, {} PA entries",
+                                        layout.power_level_count, layout.freq_point_count, table.len());
+                                    let mut vtx_state = shared.vtx.lock().unwrap();
+                                    vtx_state.power_table_layout = Some(layout);
+                                    vtx_state.pa_table = table;
+                                    drop(vtx_state);
                                     if let Some(engine) = sweep.lock().unwrap().as_mut() {
                                         engine.clear_hard_limits();
                                         engine.clear_cell_status();
                                     }
                                 }
-                                Err(e) => error!(target: "vtx", "PA table read failed: {e}"),
+                                Err(e) => error!(target: "vtx", "power table refresh failed: {e}"),
                             }
                         } else {
                             error!(target: "vtx", "RefreshCalTable requested while disconnected");
@@ -315,12 +354,15 @@ pub fn spawn(
                                     let meter_state = shared.meter.lock().unwrap();
                                     (meter_state.kind, meter_state.update_hz)
                                 };
-                                let freq_entry = pa_table.iter().find(|e| e.idx == 0);
-                                let frequencies: Vec<u16> = freq_entry
-                                    .map(|e| e.value.iter().copied().filter(|&f| f > 0).collect())
+                                let layout = shared.vtx.lock().unwrap().power_table_layout.clone();
+                                let frequencies: Vec<u16> = layout
+                                    .as_ref()
+                                    .map(|l| l.frequencies_mhz.clone())
                                     .unwrap_or_default();
-                                let sign_inverted =
-                                    freq_entry.map(|e| e.dac_sign_inverted).unwrap_or(false);
+                                let sign_inverted = layout
+                                    .as_ref()
+                                    .map(|l| l.dac_sign_inverted)
+                                    .unwrap_or(false);
 
                                 let mut target_mw_by_level = std::collections::HashMap::new();
                                 for &lvl in &levels {
@@ -369,12 +411,15 @@ pub fn spawn(
                                 let meter_state = shared.meter.lock().unwrap();
                                 (meter_state.kind, meter_state.update_hz)
                             };
-                            let freq_entry = pa_table.iter().find(|e| e.idx == 0);
-                            let frequencies: Vec<u16> = freq_entry
-                                .map(|e| e.value.iter().copied().filter(|&f| f > 0).collect())
+                            let layout = shared.vtx.lock().unwrap().power_table_layout.clone();
+                            let frequencies: Vec<u16> = layout
+                                .as_ref()
+                                .map(|l| l.frequencies_mhz.clone())
                                 .unwrap_or_default();
-                            let sign_inverted =
-                                freq_entry.map(|e| e.dac_sign_inverted).unwrap_or(false);
+                            let sign_inverted = layout
+                                .as_ref()
+                                .map(|l| l.dac_sign_inverted)
+                                .unwrap_or(false);
 
                             let mut target_mw_by_level = std::collections::HashMap::new();
                             for &lvl in &levels {
@@ -507,7 +552,7 @@ pub fn spawn(
                         if let Some(link) = vtx.as_mut() {
                             let pa_table = shared.vtx.lock().unwrap().pa_table.clone();
                             let mut sent = 0;
-                            for entry in pa_table.iter().filter(|e| e.idx > 0) {
+                            for entry in pa_table.iter() {
                                 let payload = msp::encode_pa_calibration(entry);
                                 if link
                                     .send_v2(function::SET_PACALTABLE, Some(&payload))
@@ -527,17 +572,21 @@ pub fn spawn(
                             match link.send_v2(function::SET_PACALTABLE, Some(&[0xFFu8])) {
                                 Ok(_) => {
                                     debug!(target: "vtx", "sent calibration reset-to-defaults");
-                                    match read_pa_table(link) {
-                                        Ok(table) => {
-                                            debug!(target: "vtx", "PA table refreshed after erase: {} entries", table.len());
-                                            shared.vtx.lock().unwrap().pa_table = table;
+                                    match refresh_power_table(link) {
+                                        Ok((layout, table)) => {
+                                            debug!(target: "vtx", "power table refreshed after erase: {} levels, {} freq points, {} PA entries",
+                                                layout.power_level_count, layout.freq_point_count, table.len());
+                                            let mut vtx_state = shared.vtx.lock().unwrap();
+                                            vtx_state.power_table_layout = Some(layout);
+                                            vtx_state.pa_table = table;
+                                            drop(vtx_state);
                                             if let Some(engine) = sweep.lock().unwrap().as_mut() {
                                                 engine.clear_hard_limits();
                                                 engine.clear_cell_status();
                                             }
                                         }
                                         Err(e) => {
-                                            error!(target: "vtx", "PA table read after erase failed: {e}")
+                                            error!(target: "vtx", "power table refresh after erase failed: {e}")
                                         }
                                     }
                                 }
@@ -547,6 +596,127 @@ pub fn spawn(
                             }
                         } else {
                             error!(target: "vtx", "EraseCalibration requested while disconnected");
+                        }
+                    }
+
+                    Command::SetPowerTableLayout {
+                        power_level_count,
+                        frequencies_mhz,
+                        level_overrides,
+                    } => {
+                        if let Some(link) = vtx.as_mut() {
+                            let payload = msp::encode_set_power_table_layout(
+                                power_level_count,
+                                &frequencies_mhz,
+                            );
+                            match link.send_v2(function::SET_VTX_POWER_TABLE_LAYOUT, Some(&payload))
+                            {
+                                Ok(()) => {
+                                    debug!(target: "vtx", "sent power table layout: {power_level_count} levels, {} freq points",
+                                        frequencies_mhz.len());
+                                    // Firmware applies this to RAM and marks
+                                    // it dirty immediately (see
+                                    // vtx_power_levels.c), so this read-back
+                                    // is fast even though the EEPROM write
+                                    // it kicks off in the background is not
+                                    // -- layout_dirty will likely still be
+                                    // true here, and the poll-while-dirty
+                                    // loop below picks up "write finished"
+                                    // once it clears, same as any other
+                                    // refresh.
+                                    match refresh_power_table(link) {
+                                        Ok((_layout, mut table)) => {
+                                            // Reapply pending mW/Boost/RTC6705
+                                            // edits, plus any calibration
+                                            // cells whose (mW, frequency)
+                                            // pairing survived the change, on
+                                            // top of the freshly-reset table
+                                            // -- every other cell keeps
+                                            // THIS read's (post-reset)
+                                            // value/detector, never something
+                                            // stale from before the reset.
+                                            for ov in &level_overrides {
+                                                if let Some(entry) =
+                                                    table.iter_mut().find(|e| e.idx == ov.idx)
+                                                {
+                                                    entry.m_w = ov.m_w;
+                                                    entry.ext_pa_enable = ov.ext_pa_enable;
+                                                    entry.rtc6705_level = ov.rtc6705_level;
+                                                    for (i, cell) in ov.cells.iter().enumerate() {
+                                                        if let Some((value_mv, detector_mv)) = cell
+                                                        {
+                                                            if let Some(v) = entry.value.get_mut(i)
+                                                            {
+                                                                *v = *value_mv;
+                                                            }
+                                                            if let Some(d) =
+                                                                entry.detector.get_mut(i)
+                                                            {
+                                                                *d = *detector_mv;
+                                                            }
+                                                        }
+                                                    }
+                                                    let payload = msp::encode_pa_calibration(entry);
+                                                    if let Err(e) = link.send_v2(
+                                                        function::SET_PACALTABLE,
+                                                        Some(&payload),
+                                                    ) {
+                                                        error!(target: "vtx", "failed to reapply level {} fields after layout set: {e}", ov.idx);
+                                                    }
+                                                }
+                                            }
+                                            match refresh_power_table(link) {
+                                                Ok((layout, table)) => {
+                                                    let mut vtx_state = shared.vtx.lock().unwrap();
+                                                    vtx_state.power_table_layout = Some(layout);
+                                                    vtx_state.pa_table = table;
+                                                    drop(vtx_state);
+                                                    if let Some(engine) =
+                                                        sweep.lock().unwrap().as_mut()
+                                                    {
+                                                        engine.clear_hard_limits();
+                                                        engine.clear_cell_status();
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    error!(target: "vtx", "power table refresh after reapplying level fields failed: {e}")
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            error!(target: "vtx", "power table refresh after layout set failed: {e}")
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    error!(target: "vtx", "failed to send power table layout: {e}")
+                                }
+                            }
+                        } else {
+                            error!(target: "vtx", "SetPowerTableLayout requested while disconnected");
+                        }
+                    }
+
+                    Command::SetLevelFields(entry) => {
+                        if let Some(link) = vtx.as_mut() {
+                            let idx = entry.idx;
+                            let payload = msp::encode_pa_calibration(&entry);
+                            match link.send_v2(function::SET_PACALTABLE, Some(&payload)) {
+                                Ok(()) => {
+                                    debug!(target: "vtx", "sent updated level {idx} fields");
+                                    match read_pa_table(link) {
+                                        Ok(table) => shared.vtx.lock().unwrap().pa_table = table,
+                                        Err(e) => {
+                                            error!(target: "vtx", "PA table read after level update failed: {e}")
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    error!(target: "vtx", "failed to send level {idx} update: {e}")
+                                }
+                            }
+                        } else {
+                            error!(target: "vtx", "SetLevelFields requested while disconnected");
                         }
                     }
                 }
@@ -572,6 +742,27 @@ pub fn spawn(
                     last_status_query = Instant::now();
                     if let Err(e) = link.send_v2(function::PACALIBRATION, None) {
                         error!(target: "vtx", "failed to send status query: {e}");
+                    }
+                }
+                // While the firmware last told us its EEPROM write is still
+                // pending, keep asking -- no timeout/deadline here, just a
+                // steady poll cadence until a reply reports layout_dirty
+                // cleared (see the VTX_POWER_TABLE_LAYOUT frame handler
+                // below, and vtx_power_levels.c's deferred-flush design).
+                let layout_dirty = shared
+                    .vtx
+                    .lock()
+                    .unwrap()
+                    .power_table_layout
+                    .as_ref()
+                    .is_some_and(|l| l.layout_dirty);
+                if layout_dirty
+                    && last_layout_poll.elapsed() >= LAYOUT_POLL_INTERVAL
+                    && link.can_send_now()
+                {
+                    last_layout_poll = Instant::now();
+                    if let Err(e) = link.send_v2(function::VTX_POWER_TABLE_LAYOUT, None) {
+                        error!(target: "vtx", "failed to poll power table layout: {e}");
                     }
                 }
                 if last_txrx_log.elapsed() >= TXRX_LOG_INTERVAL {
@@ -710,6 +901,25 @@ pub fn spawn(
                                     reading.frequency_mhz, reading.vref_mv, reading.detector_mv,
                                     reading.pid_active, reading.session_active, reading.mcu_temp_c, reading.ntc_raw, reading.pa_temp_c);
                                 pa_calibration_reading = Some(reading);
+                            }
+                        } else if frame.function == function::VTX_POWER_TABLE_LAYOUT {
+                            // Arrives unprompted (the immediate ACK to a SET,
+                            // sent before the firmware persists anything --
+                            // see vtx_power_levels.c) as well as in reply to
+                            // our own periodic poll below. No blocking wait
+                            // anywhere in this path: layout_dirty tells the
+                            // UI whether the EEPROM write is still pending.
+                            match msp::decode_power_table_layout(&frame.payload) {
+                                Ok(layout) => {
+                                    debug!(target: "vtx", "power table layout: levels {}/{}, freq points {}/{}, dirty={}",
+                                        layout.power_level_count, layout.power_level_max,
+                                        layout.freq_point_count, layout.freq_point_max, layout.layout_dirty);
+                                    shared.vtx.lock().unwrap().power_table_layout = Some(layout);
+                                    ctx.request_repaint();
+                                }
+                                Err(e) => {
+                                    error!(target: "vtx", "failed to decode VTX_POWER_TABLE_LAYOUT reply: {e}")
+                                }
                             }
                         }
                     }
@@ -1096,6 +1306,14 @@ fn read_pa_table(link: &mut MspLink) -> Result<Vec<msp::PaCalibration>> {
                 deadline = Instant::now() + quiet_period;
             }
             Some(frame) => {
+                // Not a PACALTABLE entry -- e.g. RC/STATUS polling from a
+                // real FC sharing this link, which arrives continuously
+                // and forever. Deliberately does NOT reset the deadline:
+                // doing so turns "wait for silence" into "wait until the
+                // FC also stops talking", which is never -- this
+                // collection must stay bounded by quiet time since the
+                // LAST PACALTABLE entry (or since the request, if none
+                // arrive at all), not by unrelated traffic on the wire.
                 debug!(target: "vtx", "ignored frame while collecting PACALTABLE, function=0x{:04x}", frame.function);
             }
             None => break,
@@ -1104,10 +1322,59 @@ fn read_pa_table(link: &mut MspLink) -> Result<Vec<msp::PaCalibration>> {
     Ok(entries)
 }
 
+fn read_power_table_layout(link: &mut MspLink) -> Result<msp::PowerTableLayout> {
+    link.send_v2(function::VTX_POWER_TABLE_LAYOUT, None)?;
+    debug!(target: "vtx", "sent VTX_POWER_TABLE_LAYOUT request");
+    // Fixed deadline, not reset on unrelated traffic -- see read_pa_table()'s
+    // doc comment on why resetting on "any frame" is wrong on a link that
+    // can carry continuous, indefinite RC/STATUS chatter from a real FC.
+    let deadline = Instant::now() + Duration::from_millis(300);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("no VTX_POWER_TABLE_LAYOUT response within timeout");
+        }
+        match link.read_frame(remaining)? {
+            Some(frame) if frame.function == function::VTX_POWER_TABLE_LAYOUT => {
+                let layout = msp::decode_power_table_layout(&frame.payload)?;
+                debug!(target: "vtx", "power table layout: levels {}/{}, freq points {}/{}, dirty={}",
+                    layout.power_level_count, layout.power_level_max,
+                    layout.freq_point_count, layout.freq_point_max, layout.layout_dirty);
+                return Ok(layout);
+            }
+            Some(frame) => {
+                debug!(target: "vtx", "ignored frame while awaiting power table layout, function=0x{:04x}", frame.function);
+            }
+            None => anyhow::bail!("no VTX_POWER_TABLE_LAYOUT response within timeout"),
+        }
+    }
+}
+
+/// Reads the power-table layout, then (only once that's fully in hand)
+/// the PA calibration table -- two separate, non-overlapping
+/// request/response turnarounds, never racing each other for the same
+/// incoming frames. Callers apply the result to shared state in a single
+/// lock, so the UI never observes a half-updated snapshot (layout from
+/// one moment, PA table from another).
+fn refresh_power_table(
+    link: &mut MspLink,
+) -> Result<(msp::PowerTableLayout, Vec<msp::PaCalibration>)> {
+    let layout = read_power_table_layout(link)?;
+    let table = read_pa_table(link)?;
+    Ok((layout, table))
+}
+
+const VTX_CONFIG_REPLY_TIMEOUT: Duration = Duration::from_millis(300);
+
 fn read_vtx_config(link: &mut MspLink) -> Result<msp::VtxConfig> {
     link.send_v1(function::VTX_CONFIG as u8, &[])?;
     debug!(target: "vtx", "sent VTX_CONFIG query");
-    let deadline = Instant::now() + Duration::from_millis(300);
+    // Fixed deadline from the send, NOT reset on unrelated traffic: this
+    // link can carry continuous, indefinite RC/STATUS chatter from a real
+    // FC (see read_pa_table()'s doc comment on the same point), so
+    // resetting on "any frame" would mean "wait until that FC also stops
+    // talking" -- i.e. never.
+    let deadline = Instant::now() + VTX_CONFIG_REPLY_TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -1117,7 +1384,9 @@ fn read_vtx_config(link: &mut MspLink) -> Result<msp::VtxConfig> {
             Some(frame) if frame.function == function::VTX_CONFIG && !frame.payload.is_empty() => {
                 return msp::decode_vtx_config(&frame.payload);
             }
-            Some(_) => continue,
+            Some(frame) => {
+                debug!(target: "vtx", "ignored frame while awaiting VTX_CONFIG, function=0x{:04x}", frame.function);
+            }
             None => anyhow::bail!("no VTX_CONFIG response within timeout"),
         }
     }
