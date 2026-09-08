@@ -1,3 +1,4 @@
+use crate::calibration_engine;
 use crate::power_meter::PowerMeterKind;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,10 @@ const SETTINGS_FILE: &str = "settings.json";
 
 fn default_attenuation_db() -> f32 {
     30.0
+}
+
+fn default_warm_up_max_secs() -> u32 {
+    calibration_engine::WARM_UP_MAX_DURATION_DEFAULT_SECS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +26,8 @@ pub struct AppSettings {
     pub attenuation_db: f32,
     #[serde(default)]
     pub vtx_table_path: String,
+    #[serde(default = "default_warm_up_max_secs")]
+    pub warm_up_max_secs: u32,
 }
 
 impl Default for AppSettings {
@@ -31,6 +38,7 @@ impl Default for AppSettings {
             meter_kind: PowerMeterKind::default(),
             attenuation_db: default_attenuation_db(),
             vtx_table_path: String::new(),
+            warm_up_max_secs: default_warm_up_max_secs(),
         }
     }
 }

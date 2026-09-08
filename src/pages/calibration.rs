@@ -41,6 +41,16 @@ fn format_power(mw: f32) -> String {
 
 pub struct CalibrationPageState {
     pub tolerance_pct: f32,
+    // Persisted (see AppSettings::warm_up_max_secs) -- wired in from
+    // settings at startup by app.rs, saved back to settings.json whenever
+    // the user changes it. Not a client-side-only default: the same
+    // ceiling is what SweepEngine actually soaks against.
+    pub warm_up_max_secs: u32,
+    // NOT persisted -- reflects live hardware, not user preference. Starts
+    // true; forced false (and the checkbox disabled) once the worker
+    // reports ntc_raw==0, meaning no NTC is fitted, so warm-up has nothing
+    // to read from that probe. See the "Use NTC" checkbox in show().
+    pub use_ntc: bool,
     pub checked: HashMap<u8, bool>,
     show_confirm_dialog: bool,
     show_erase_confirm_dialog: bool,
@@ -78,6 +88,8 @@ impl Default for CalibrationPageState {
     fn default() -> Self {
         Self {
             tolerance_pct: 10.0,
+            warm_up_max_secs: calibration_engine::WARM_UP_MAX_DURATION_DEFAULT_SECS,
+            use_ntc: true,
             checked: HashMap::new(),
             show_confirm_dialog: false,
             show_erase_confirm_dialog: false,
@@ -1026,6 +1038,19 @@ pub fn show(
         let vtx = shared.vtx.lock().unwrap();
         vtx.status.as_ref().and_then(|v| v.boost_on)
     };
+    // ntc_raw==0 means no NTC is fitted (an open/absent sensor reads 0, not
+    // a plausible-but-wrong temperature) -- force "Use NTC" off and make it
+    // non-interactive so warm-up falls back to MCU temperature. Anything
+    // else (a real reading, or not heard from yet) leaves the user's
+    // choice alone.
+    let ntc_raw = {
+        let vtx = shared.vtx.lock().unwrap();
+        vtx.status.as_ref().and_then(|v| v.ntc_raw)
+    };
+    let ntc_present = ntc_raw != Some(0);
+    if !ntc_present {
+        page.use_ntc = false;
+    }
     let any_checked = page.checked.values().any(|&v| v);
     let overall_ready = {
         let (vtx_state, meter_state) = shared.port_states();
@@ -1044,7 +1069,7 @@ pub fn show(
             d.fine_highest_avg_mw,
             d.detector,
         ),
-        None => ("Inactive", false, None, None, None),
+        None => ("Inactive".to_string(), false, None, None, None),
     };
 
     const MAX_GROUP_HEIGHT: f32 = 400.0;
@@ -1092,6 +1117,8 @@ pub fn show(
                                         let _ = cmd_tx.send(Command::StartSweep {
                                             levels,
                                             tolerance_pct: page.tolerance_pct,
+                                            warm_up_max_secs: page.warm_up_max_secs,
+                                            use_ntc: page.use_ntc,
                                         });
                                     } else {
                                         page.show_confirm_dialog = true;
@@ -1111,7 +1138,11 @@ pub fn show(
                                         .map(|(&k, _)| k)
                                         .collect();
                                     levels.sort_unstable();
-                                    let _ = cmd_tx.send(Command::StartManual { levels });
+                                    let _ = cmd_tx.send(Command::StartManual {
+                                        levels,
+                                        warm_up_max_secs: page.warm_up_max_secs,
+                                        use_ntc: page.use_ntc,
+                                    });
                                 }
 
                                 if ui
@@ -1240,11 +1271,45 @@ pub fn show(
                         .num_columns(2)
                         .show(ui, |ui| {
                             grid_label(ui, "Scan detector tolerance");
-                            ui.add(
+                            ui.add_enabled(
+                                !sweep_active,
                                 egui::DragValue::new(&mut page.tolerance_pct)
                                     .range(0.1..=50.0)
                                     .suffix("%")
                                     .speed(0.1),
+                            );
+                            ui.end_row();
+
+                            grid_label(ui, "Warm-up timeout");
+                            let mut warm_up_max_secs = page.warm_up_max_secs;
+                            if ui
+                                .add_enabled(
+                                    !sweep_active,
+                                    egui::Slider::new(
+                                        &mut warm_up_max_secs,
+                                        calibration_engine::WARM_UP_MAX_DURATION_MIN_SECS
+                                            ..=calibration_engine::WARM_UP_MAX_DURATION_MAX_SECS,
+                                    )
+                                    .suffix("s"),
+                                )
+                                .changed()
+                            {
+                                page.warm_up_max_secs = warm_up_max_secs;
+                                let mut settings = AppSettings::load();
+                                settings.warm_up_max_secs = warm_up_max_secs;
+                                let _ = settings.save();
+                            }
+                            ui.end_row();
+
+                            grid_label(ui, "Use NTC");
+                            ui.add_enabled(
+                                ntc_present && !sweep_active,
+                                egui::Checkbox::new(&mut page.use_ntc, ""),
+                            )
+                            .on_hover_text(
+                                "Soak on the PA's NTC temperature during warm-up. Disabled \
+                                     automatically (and falls back to MCU temperature) when no \
+                                     NTC is fitted.",
                             );
                             ui.end_row();
                         });
@@ -1374,6 +1439,8 @@ pub fn show(
             let _ = cmd_tx.send(Command::StartSweep {
                 levels,
                 tolerance_pct: page.tolerance_pct,
+                warm_up_max_secs: page.warm_up_max_secs,
+                use_ntc: page.use_ntc,
             });
         }
     }

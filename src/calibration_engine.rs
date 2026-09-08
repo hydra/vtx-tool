@@ -144,7 +144,12 @@ const DETECTOR_BRACKET_CONVERGE_MV: i32 = 3;
 // maximum can destroy the hardware, and its own quiescent dissipation while
 // enabled is enough to reach a stable operating temperature.
 const WARM_UP_TEMP_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
-const WARM_UP_MAX_DURATION: Duration = Duration::from_secs(120);
+// The overall soak ceiling is user-configurable (SweepEngine.warm_up_max,
+// see the "Warm-up timeout" setting in calibration.rs) -- these bound and
+// seed that setting, kept here since this module owns warm-up semantics.
+pub const WARM_UP_MAX_DURATION_DEFAULT_SECS: u32 = 120;
+pub const WARM_UP_MAX_DURATION_MIN_SECS: u32 = 15;
+pub const WARM_UP_MAX_DURATION_MAX_SECS: u32 = 120;
 // A well-placed NTC near the PA tracks junction temperature closely, so a short
 // flat window is enough. MCU temperature is always available but lags and moves
 // slowly, so it only earns an early exit after a longer minimum soak; with no
@@ -169,8 +174,8 @@ enum ThermalProbe {
 }
 
 impl ThermalProbe {
-    fn select(pa_temp_c: Option<f32>, mcu_temp_c: Option<f32>) -> Self {
-        if plausible_temp_c(pa_temp_c).is_some() {
+    fn select(pa_temp_c: Option<f32>, mcu_temp_c: Option<f32>, use_ntc: bool) -> Self {
+        if use_ntc && plausible_temp_c(pa_temp_c).is_some() {
             ThermalProbe::Pa
         } else if plausible_temp_c(mcu_temp_c).is_some() {
             ThermalProbe::Mcu
@@ -226,8 +231,12 @@ impl ThermalProbe {
     }
 }
 
-fn warm_up_settled(st: &WarmUpState, elapsed: Duration) -> Option<&'static str> {
-    if elapsed >= WARM_UP_MAX_DURATION {
+fn warm_up_settled(
+    st: &WarmUpState,
+    elapsed: Duration,
+    max_duration: Duration,
+) -> Option<&'static str> {
+    if elapsed >= max_duration {
         return Some("max soak time");
     }
     if st.probe == ThermalProbe::None {
@@ -365,7 +374,7 @@ pub struct CurrentStep {
 }
 
 pub struct StepDebugInfo {
-    pub scan_phase: &'static str,
+    pub scan_phase: String,
     pub drop_detector_active: bool,
     pub fine_bound_mv: Option<i32>,
     pub fine_highest_avg_mw: Option<f32>,
@@ -386,6 +395,8 @@ pub struct SweepEngine {
     pub sign_inverted: bool,
     pub target_mw_by_level: HashMap<u8, u16>,
     pub sweep_hz: f64,
+    warm_up_max: Duration,
+    use_ntc: bool,
 
     pub state: EngineState,
     freq_idx: usize,
@@ -457,6 +468,8 @@ impl SweepEngine {
         sign_inverted: bool,
         target_mw_by_level: HashMap<u8, u16>,
         meter_max_hz: u32,
+        warm_up_max: Duration,
+        use_ntc: bool,
     ) -> Self {
         let mut per_level_status = HashMap::new();
         for &lvl in &levels {
@@ -470,6 +483,8 @@ impl SweepEngine {
             sign_inverted,
             target_mw_by_level,
             sweep_hz: 10.0_f64.min(meter_max_hz as f64),
+            warm_up_max,
+            use_ntc,
             state: EngineState::Idle,
             freq_idx: 0,
             level_idx: 0,
@@ -1067,8 +1082,8 @@ impl SweepEngine {
         match step {
             AutomaticStep::EnteringPoint if self.warm_up_pending => {
                 let st = self.build_warm_up_state();
-                debug!(target: "vtx", "[sweep] warming up: PA at its lowest-power DAC endpoint (level={} vbias_mv={} boost=On, sign_inverted={}), soaking on the {} sensor (max {WARM_UP_MAX_DURATION:?})",
-                    st.level, st.vbias_mv, self.sign_inverted, st.probe.label());
+                debug!(target: "vtx", "[sweep] warming up: PA at its lowest-power DAC endpoint (level={} vbias_mv={} boost=On, sign_inverted={}), soaking on the {} sensor (max {:?})",
+                    st.level, st.vbias_mv, self.sign_inverted, st.probe.label(), self.warm_up_max);
                 for &lvl in &self.levels {
                     self.per_level_status.insert(
                         lvl,
@@ -1144,7 +1159,7 @@ impl SweepEngine {
             level: soak_level,
             vbias_mv: coarse_ramp_start_vbias_mv(self.sign_inverted, bound_lo, bound_hi),
             started: Instant::now(),
-            probe: ThermalProbe::select(self.last_pa_temp_c, self.last_mcu_temp_c),
+            probe: ThermalProbe::select(self.last_pa_temp_c, self.last_mcu_temp_c, self.use_ntc),
             temps: VecDeque::new(),
         }
     }
@@ -1157,7 +1172,8 @@ impl SweepEngine {
     ) -> anyhow::Result<bool> {
         // A status frame carrying the NTC may only arrive after the soak starts;
         // upgrade to the better sensor when it appears, never downgrade on a blip.
-        let available = ThermalProbe::select(self.last_pa_temp_c, self.last_mcu_temp_c);
+        let available =
+            ThermalProbe::select(self.last_pa_temp_c, self.last_mcu_temp_c, self.use_ntc);
         if available.rank() > st.probe.rank() {
             st.probe = available;
             st.temps.clear();
@@ -1180,7 +1196,7 @@ impl SweepEngine {
         }
 
         let elapsed = st.started.elapsed();
-        if let Some(reason) = warm_up_settled(&st, elapsed) {
+        if let Some(reason) = warm_up_settled(&st, elapsed, self.warm_up_max) {
             debug!(target: "vtx", "[sweep] warm-up done after {elapsed:?} ({reason}) -- starting calibration");
             self.pa_enable_settle_pending = false;
             self.boost_settle_until = None;
@@ -1650,22 +1666,28 @@ impl SweepEngine {
                         .map(|t| t.elapsed() >= PA_FAILURE_GRACE_DURATION)
                         .unwrap_or(false);
                 StepDebugInfo {
-                    scan_phase,
+                    scan_phase: scan_phase.to_string(),
                     drop_detector_active,
                     fine_bound_mv: st.fine_bound_mv,
                     fine_highest_avg_mw: st.fine_highest_avg_mw,
                     detector: None,
                 }
             }
-            EngineState::Automatic(AutomaticStep::WarmUp(_)) => StepDebugInfo {
-                scan_phase: "WarmUp",
-                drop_detector_active: false,
-                fine_bound_mv: None,
-                fine_highest_avg_mw: None,
-                detector: None,
-            },
+            EngineState::Automatic(AutomaticStep::WarmUp(st)) => {
+                let remaining_secs = self
+                    .warm_up_max
+                    .saturating_sub(st.started.elapsed())
+                    .as_secs();
+                StepDebugInfo {
+                    scan_phase: format!("Warmup (timeout in: {remaining_secs}s)"),
+                    drop_detector_active: false,
+                    fine_bound_mv: None,
+                    fine_highest_avg_mw: None,
+                    detector: None,
+                }
+            }
             EngineState::Automatic(AutomaticStep::ScanDetector(st)) => StepDebugInfo {
-                scan_phase: "Inactive",
+                scan_phase: "Inactive".to_string(),
                 drop_detector_active: false,
                 fine_bound_mv: None,
                 fine_highest_avg_mw: None,
@@ -1680,7 +1702,7 @@ impl SweepEngine {
                 }),
             },
             _ => StepDebugInfo {
-                scan_phase: "Inactive",
+                scan_phase: "Inactive".to_string(),
                 drop_detector_active: false,
                 fine_bound_mv: None,
                 fine_highest_avg_mw: None,

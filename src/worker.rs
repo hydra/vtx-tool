@@ -51,9 +51,13 @@ pub enum Command {
     StartSweep {
         levels: Vec<u8>,
         tolerance_pct: f32,
+        warm_up_max_secs: u32,
+        use_ntc: bool,
     },
     StartManual {
         levels: Vec<u8>,
+        warm_up_max_secs: u32,
+        use_ntc: bool,
     },
     SetManualDac {
         mv: i32,
@@ -324,6 +328,8 @@ pub fn spawn(
                     Command::StartSweep {
                         levels,
                         tolerance_pct,
+                        warm_up_max_secs,
+                        use_ntc,
                     } => {
                         let (vtx_state_now, meter_state_now) = shared.port_states();
                         if vtx_state_now != PortState::Ready || meter_state_now != PortState::Ready
@@ -383,6 +389,8 @@ pub fn spawn(
                                         sign_inverted,
                                         target_mw_by_level,
                                         meter_kind.max_update_hz(),
+                                        Duration::from_secs(warm_up_max_secs as u64),
+                                        use_ntc,
                                     );
                                     engine.start(meter_kind.capability());
                                     let sweep_hz = engine.sweep_hz;
@@ -399,7 +407,11 @@ pub fn spawn(
                         }
                     }
 
-                    Command::StartManual { levels } => {
+                    Command::StartManual {
+                        levels,
+                        warm_up_max_secs,
+                        use_ntc,
+                    } => {
                         let (vtx_state_now, meter_state_now) = shared.port_states();
                         if vtx_state_now != PortState::Ready || meter_state_now != PortState::Ready
                         {
@@ -440,6 +452,8 @@ pub fn spawn(
                                     sign_inverted,
                                     target_mw_by_level,
                                     meter_kind.max_update_hz(),
+                                    Duration::from_secs(warm_up_max_secs as u64),
+                                    use_ntc,
                                 );
                                 engine.start_manual(meter_kind.capability());
                                 if let Some(&level) = engine.levels.first() {

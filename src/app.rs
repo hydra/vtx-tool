@@ -121,6 +121,8 @@ impl App {
         initial_settings: AppSettings,
         initial_meter_kind: PowerMeterKind,
     ) -> Self {
+        let mut calibration_page = CalibrationPageState::default();
+        calibration_page.warm_up_max_secs = initial_settings.warm_up_max_secs;
         Self {
             shared,
             vtx_table,
@@ -133,7 +135,7 @@ impl App {
                 file_path: initial_settings.vtx_table_path.clone(),
                 ..VtxTablePageState::default()
             },
-            calibration_page: CalibrationPageState::default(),
+            calibration_page,
             vtx_port_input: initial_settings.vtx_port,
             meter_port_input: initial_settings.meter_port,
             meter_kind: initial_meter_kind,
