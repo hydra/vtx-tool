@@ -565,17 +565,19 @@ pub fn spawn(
                     Command::SendCalTableToVtx => {
                         if let Some(link) = vtx.as_mut() {
                             let pa_table = shared.vtx.lock().unwrap().pa_table.clone();
-                            let mut sent = 0;
-                            for entry in pa_table.iter() {
-                                let payload = msp::encode_pa_calibration(entry);
-                                if link
-                                    .send_v2(function::SET_PACALTABLE, Some(&payload))
-                                    .is_ok()
-                                {
-                                    sent += 1;
+                            match send_and_verify_pa_entries(link, &pa_table) {
+                                Ok((confirmed_table, failed)) => {
+                                    if failed.is_empty() {
+                                        debug!(target: "vtx", "sent and confirmed {} calibration table entries", pa_table.len());
+                                    } else {
+                                        error!(target: "vtx", "calibration data for levels {failed:?} did not confirm on the VTX -- send was lost in transit, try again");
+                                    }
+                                    shared.vtx.lock().unwrap().pa_table = confirmed_table;
+                                }
+                                Err(e) => {
+                                    error!(target: "vtx", "calibration table readback failed: {e}")
                                 }
                             }
-                            debug!(target: "vtx", "sent {sent} calibration table entries to VTX");
                         } else {
                             error!(target: "vtx", "SendCalTableToVtx requested while disconnected");
                         }
@@ -649,6 +651,7 @@ pub fn spawn(
                                             // THIS read's (post-reset)
                                             // value/detector, never something
                                             // stale from before the reset.
+                                            let mut to_send = Vec::new();
                                             for ov in &level_overrides {
                                                 if let Some(entry) =
                                                     table.iter_mut().find(|e| e.idx == ov.idx)
@@ -670,13 +673,18 @@ pub fn spawn(
                                                             }
                                                         }
                                                     }
-                                                    let payload = msp::encode_pa_calibration(entry);
-                                                    if let Err(e) = link.send_v2(
-                                                        function::SET_PACALTABLE,
-                                                        Some(&payload),
-                                                    ) {
-                                                        error!(target: "vtx", "failed to reapply level {} fields after layout set: {e}", ov.idx);
+                                                    to_send.push(entry.clone());
+                                                }
+                                            }
+
+                                            match send_and_verify_pa_entries(link, &to_send) {
+                                                Ok((_confirmed, failed)) => {
+                                                    if !failed.is_empty() {
+                                                        error!(target: "vtx", "level overrides for {failed:?} did not confirm on the VTX after the layout reset");
                                                     }
+                                                }
+                                                Err(e) => {
+                                                    error!(target: "vtx", "failed to verify level overrides after layout set: {e}")
                                                 }
                                             }
                                             match refresh_power_table(link) {
@@ -1376,6 +1384,47 @@ fn refresh_power_table(
     let layout = read_power_table_layout(link)?;
     let table = read_pa_table(link)?;
     Ok((layout, table))
+}
+
+const SEND_AND_VERIFY_MAX_ATTEMPTS: u32 = 3;
+
+/// Sends each of `entries` via SET_PACALTABLE, paced by
+/// `calibration_engine::SEND_INTERVAL` between sends -- back-to-back with
+/// no gap and no verification can silently lose one on the wire, since
+/// `send_v2()` returning `Ok` only means the bytes were written to the
+/// serial port, not that the VTX received or applied them. After sending
+/// a batch, reads the table back and retries only whichever entries
+/// didn't confirm, up to `SEND_AND_VERIFY_MAX_ATTEMPTS` times. Returns the
+/// actual, confirmed table state as read back from the VTX (which may
+/// still diverge from `entries` for anything that never confirmed) and
+/// the idxs of any entries that never confirmed.
+fn send_and_verify_pa_entries(
+    link: &mut MspLink,
+    entries: &[msp::PaCalibration],
+) -> Result<(Vec<msp::PaCalibration>, Vec<u8>)> {
+    let mut pending: Vec<msp::PaCalibration> = entries.to_vec();
+    let mut confirmed_table: Vec<msp::PaCalibration> = entries.to_vec();
+    for attempt in 1..=SEND_AND_VERIFY_MAX_ATTEMPTS {
+        if pending.is_empty() {
+            break;
+        }
+        debug!(target: "vtx", "sending {} calibration table entries to VTX (attempt {attempt}/{SEND_AND_VERIFY_MAX_ATTEMPTS})", pending.len());
+        for entry in &pending {
+            let payload = msp::encode_pa_calibration(entry);
+            if let Err(e) = link.send_v2(function::SET_PACALTABLE, Some(&payload)) {
+                error!(target: "vtx", "failed to send level {} calibration: {e}", entry.idx);
+            }
+            std::thread::sleep(calibration_engine::SEND_INTERVAL);
+        }
+        confirmed_table = read_pa_table(link)?;
+        pending.retain(|sent| {
+            !confirmed_table
+                .iter()
+                .any(|c| c.idx == sent.idx && c == sent)
+        });
+    }
+    let failed: Vec<u8> = pending.iter().map(|e| e.idx).collect();
+    Ok((confirmed_table, failed))
 }
 
 const VTX_CONFIG_REPLY_TIMEOUT: Duration = Duration::from_millis(300);

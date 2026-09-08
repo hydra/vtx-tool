@@ -128,7 +128,8 @@ const SETTLE_BELOW_TARGET_TIMEOUT: Duration = Duration::from_secs(60);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(500);
 const HEARTBEAT_BACKOFF_MV: i32 = 50;
 const PINNED_LIMIT: u32 = 5;
-const SEND_INTERVAL: Duration = Duration::from_millis(100);
+
+pub(crate) const SEND_INTERVAL: Duration = Duration::from_millis(100);
 
 const SCAN_PA_SAMPLE_COUNT: usize = 4;
 const DETECTOR_BACKOFF_SAMPLE_COUNT: usize = 1;
