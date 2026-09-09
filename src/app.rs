@@ -16,6 +16,14 @@ const MIN_FREQ_KHZ: u32 = 5_600_000;
 const MAX_FREQ_KHZ: u32 = 6_000_000;
 pub const LEFT_COLUMN_MIN_WIDTH: f32 = 150.0;
 
+fn theme_preference_label(preference: egui::ThemePreference) -> &'static str {
+    match preference {
+        egui::ThemePreference::Light => "☀ Light",
+        egui::ThemePreference::Dark => "🌙 Dark",
+        egui::ThemePreference::System => "💻 Auto",
+    }
+}
+
 pub fn grid_label(ui: &mut egui::Ui, text: &str) {
     ui.scope(|ui| {
         ui.set_min_width(LEFT_COLUMN_MIN_WIDTH);
@@ -160,6 +168,38 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut Frame) {
+        egui::Panel::top("top_panel").show(ui, |ui| {
+            egui::Sides::new().show(
+                ui,
+                |ui| {
+                    ui.menu_button("File", |ui| {
+                        if ui.button("Exit").clicked() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                },
+                |ui| {
+                    let mut preference = ui.ctx().options(|opt| opt.theme_preference);
+                    egui::ComboBox::from_id_salt("theme_preference")
+                        .selected_text(theme_preference_label(preference))
+                        .show_ui(ui, |ui| {
+                            for option in [
+                                egui::ThemePreference::Light,
+                                egui::ThemePreference::Dark,
+                                egui::ThemePreference::System,
+                            ] {
+                                ui.selectable_value(
+                                    &mut preference,
+                                    option,
+                                    theme_preference_label(option),
+                                );
+                            }
+                        });
+                    ui.ctx().set_theme(preference);
+                },
+            );
+        });
+
         egui::Panel::bottom("logs_panel")
             .resizable(true)
             .default_size(220.0)
