@@ -241,22 +241,41 @@ fn resize_levels(
 
 const SKIP_DEBOUNCE: Duration = Duration::from_millis(500);
 
-fn cell_color(status: CellStatus) -> Option<egui::Color32> {
-    match status {
-        CellStatus::Default => None,
-        CellStatus::Calibrated => Some(egui::Color32::from_rgb(45, 85, 55)),
-        CellStatus::Current => Some(egui::Color32::from_rgb(45, 70, 100)),
-        CellStatus::LimitHit => Some(egui::Color32::from_rgb(100, 45, 45)),
-        CellStatus::Uncalibrated => Some(egui::Color32::from_rgb(100, 78, 40)),
-        CellStatus::Skipped => Some(egui::Color32::from_rgb(70, 70, 75)),
-        CellStatus::PaFailure => Some(egui::Color32::from_rgb(165, 80, 15)),
-        CellStatus::NotSettled => Some(egui::Color32::from_rgb(140, 100, 20)),
-        CellStatus::Manual => Some(egui::Color32::from_rgb(80, 55, 100)),
+// Dark-mode fills are dark, desaturated tints meant to sit under light
+// text; light-mode fills are the same hues lifted to pastel tints meant to
+// sit under dark text -- the two aren't derivable from one another by a
+// simple brightness flip, so each is its own table rather than one
+// hard-coded set that only reads correctly against a dark background.
+fn cell_color(status: CellStatus, dark_mode: bool) -> Option<egui::Color32> {
+    if dark_mode {
+        match status {
+            CellStatus::Default => None,
+            CellStatus::Calibrated => Some(egui::Color32::from_rgb(45, 85, 55)),
+            CellStatus::Current => Some(egui::Color32::from_rgb(45, 70, 100)),
+            CellStatus::LimitHit => Some(egui::Color32::from_rgb(100, 45, 45)),
+            CellStatus::Uncalibrated => Some(egui::Color32::from_rgb(100, 78, 40)),
+            CellStatus::Skipped => Some(egui::Color32::from_rgb(70, 70, 75)),
+            CellStatus::PaFailure => Some(egui::Color32::from_rgb(165, 80, 15)),
+            CellStatus::NotSettled => Some(egui::Color32::from_rgb(140, 100, 20)),
+            CellStatus::Manual => Some(egui::Color32::from_rgb(80, 55, 100)),
+        }
+    } else {
+        match status {
+            CellStatus::Default => None,
+            CellStatus::Calibrated => Some(egui::Color32::from_rgb(198, 235, 205)),
+            CellStatus::Current => Some(egui::Color32::from_rgb(200, 220, 245)),
+            CellStatus::LimitHit => Some(egui::Color32::from_rgb(245, 200, 200)),
+            CellStatus::Uncalibrated => Some(egui::Color32::from_rgb(245, 224, 180)),
+            CellStatus::Skipped => Some(egui::Color32::from_rgb(220, 220, 224)),
+            CellStatus::PaFailure => Some(egui::Color32::from_rgb(250, 210, 170)),
+            CellStatus::NotSettled => Some(egui::Color32::from_rgb(247, 223, 150)),
+            CellStatus::Manual => Some(egui::Color32::from_rgb(222, 205, 235)),
+        }
     }
 }
 
 fn colored_cell(ui: &mut egui::Ui, text: String, status: CellStatus) {
-    if let Some(color) = cell_color(status) {
+    if let Some(color) = cell_color(status, ui.visuals().dark_mode) {
         ui.painter().rect_filled(ui.max_rect(), 0.0, color);
     }
     if status == CellStatus::Current {
