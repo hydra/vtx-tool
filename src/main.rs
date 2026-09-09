@@ -7,6 +7,7 @@ mod pages;
 mod power_meter;
 mod settings;
 mod state;
+mod theme;
 mod vtxtable;
 mod worker;
 

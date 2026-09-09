@@ -1,6 +1,7 @@
 use crate::msp::{VtxBand, VtxPowerLevel};
 use crate::settings::AppSettings;
 use crate::state::SharedHandles;
+use crate::theme;
 use crate::vtxtable::VtxTableConfig;
 use crate::worker::Command;
 use eframe::egui;
@@ -84,11 +85,12 @@ pub fn show(
             ui.checkbox(&mut sync.ready, "Ready");
             ui.separator();
             ui.label("Synchronized:");
+            let palette = theme::palette(ui);
             ui.colored_label(
                 if sync.synchronized {
-                    egui::Color32::GREEN
+                    palette.success
                 } else {
-                    egui::Color32::RED
+                    palette.error
                 },
                 if sync.synchronized { "True" } else { "False" },
             );
@@ -151,7 +153,7 @@ pub fn show(
         });
 
         if let Some(err) = &page.last_error {
-            ui.colored_label(egui::Color32::RED, err);
+            ui.colored_label(theme::palette(ui).error, err);
         }
     });
 

@@ -92,11 +92,10 @@ pub fn init(ui_max_level: LevelFilter) -> &'static SharedLogs {
 }
 
 fn level_color(ui: &eframe::egui::Ui, level: Level) -> eframe::egui::Color32 {
-    use eframe::egui::Color32;
     match level {
-        Level::Error => Color32::from_rgb(220, 80, 80),
-        Level::Warn => Color32::from_rgb(220, 180, 60),
-        Level::Debug | Level::Trace => Color32::GRAY,
+        Level::Error => crate::theme::palette(ui).error,
+        Level::Warn => crate::theme::palette(ui).warning,
+        Level::Debug | Level::Trace => crate::theme::palette(ui).neutral,
         Level::Info => ui.visuals().text_color(),
     }
 }

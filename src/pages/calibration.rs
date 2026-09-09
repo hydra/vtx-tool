@@ -5,6 +5,7 @@ use crate::msp;
 use crate::power_meter::{nearest_band, FrequencyCapability};
 use crate::settings::AppSettings;
 use crate::state::SharedHandles;
+use crate::theme;
 use crate::worker::{Command, LevelOverride, SharedSweep, HISTORY_WINDOW_SECS};
 use eframe::egui;
 use egui::SliderClamping;
@@ -241,41 +242,22 @@ fn resize_levels(
 
 const SKIP_DEBOUNCE: Duration = Duration::from_millis(500);
 
-// Dark-mode fills are dark, desaturated tints meant to sit under light
-// text; light-mode fills are the same hues lifted to pastel tints meant to
-// sit under dark text -- the two aren't derivable from one another by a
-// simple brightness flip, so each is its own table rather than one
-// hard-coded set that only reads correctly against a dark background.
-fn cell_color(status: CellStatus, dark_mode: bool) -> Option<egui::Color32> {
-    if dark_mode {
-        match status {
-            CellStatus::Default => None,
-            CellStatus::Calibrated => Some(egui::Color32::from_rgb(45, 85, 55)),
-            CellStatus::Current => Some(egui::Color32::from_rgb(45, 70, 100)),
-            CellStatus::LimitHit => Some(egui::Color32::from_rgb(100, 45, 45)),
-            CellStatus::Uncalibrated => Some(egui::Color32::from_rgb(100, 78, 40)),
-            CellStatus::Skipped => Some(egui::Color32::from_rgb(70, 70, 75)),
-            CellStatus::PaFailure => Some(egui::Color32::from_rgb(165, 80, 15)),
-            CellStatus::NotSettled => Some(egui::Color32::from_rgb(140, 100, 20)),
-            CellStatus::Manual => Some(egui::Color32::from_rgb(80, 55, 100)),
-        }
-    } else {
-        match status {
-            CellStatus::Default => None,
-            CellStatus::Calibrated => Some(egui::Color32::from_rgb(198, 235, 205)),
-            CellStatus::Current => Some(egui::Color32::from_rgb(200, 220, 245)),
-            CellStatus::LimitHit => Some(egui::Color32::from_rgb(245, 200, 200)),
-            CellStatus::Uncalibrated => Some(egui::Color32::from_rgb(245, 224, 180)),
-            CellStatus::Skipped => Some(egui::Color32::from_rgb(220, 220, 224)),
-            CellStatus::PaFailure => Some(egui::Color32::from_rgb(250, 210, 170)),
-            CellStatus::NotSettled => Some(egui::Color32::from_rgb(247, 223, 150)),
-            CellStatus::Manual => Some(egui::Color32::from_rgb(222, 205, 235)),
-        }
+fn cell_color(status: CellStatus, palette: &theme::Palette) -> Option<egui::Color32> {
+    match status {
+        CellStatus::Default => None,
+        CellStatus::Calibrated => Some(palette.cal_calibrated),
+        CellStatus::Current => Some(palette.cal_current),
+        CellStatus::LimitHit => Some(palette.cal_limit_hit),
+        CellStatus::Uncalibrated => Some(palette.cal_uncalibrated),
+        CellStatus::Skipped => Some(palette.cal_skipped),
+        CellStatus::PaFailure => Some(palette.cal_pa_failure),
+        CellStatus::NotSettled => Some(palette.cal_not_settled),
+        CellStatus::Manual => Some(palette.cal_manual),
     }
 }
 
 fn colored_cell(ui: &mut egui::Ui, text: String, status: CellStatus) {
-    if let Some(color) = cell_color(status, ui.visuals().dark_mode) {
+    if let Some(color) = cell_color(status, theme::palette(ui)) {
         ui.painter().rect_filled(ui.max_rect(), 0.0, color);
     }
     if status == CellStatus::Current {
@@ -576,16 +558,15 @@ pub fn show(
             plot = plot.reset();
             page.plot_reset_requested = false;
         }
+        let palette = theme::palette(ui);
         let plot_response = plot.show(ui, |plot_ui| {
             plot_ui.line(Line::new("Power (mW)", power_points));
             if !temp_points_raw.is_empty() {
-                plot_ui.line(
-                    Line::new("PA temp (°C)", temp_points_scaled).color(egui::Color32::YELLOW),
-                );
+                plot_ui.line(Line::new("PA temp (°C)", temp_points_scaled).color(palette.temp_pa));
             }
             if !mcu_temp_points_raw.is_empty() {
                 plot_ui.line(
-                    Line::new("MCU temp (°C)", mcu_temp_points_scaled).color(egui::Color32::ORANGE),
+                    Line::new("MCU temp (°C)", mcu_temp_points_scaled).color(palette.temp_mcu),
                 );
             }
         });
@@ -1022,12 +1003,13 @@ pub fn show(
         // in this -- layout_dirty is polled (see worker.rs) until the
         // firmware itself reports the deferred EEPROM write has landed.
         if let Some(l) = &layout {
+            let palette = theme::palette(ui);
             if has_pending_changes {
-                ui.colored_label(egui::Color32::YELLOW, "Layout changes pending");
+                ui.colored_label(palette.warning, "Layout changes pending");
             } else if l.layout_dirty {
-                ui.colored_label(egui::Color32::YELLOW, "EEPROM write in progress...");
+                ui.colored_label(palette.warning, "EEPROM write in progress...");
             } else {
-                ui.colored_label(egui::Color32::GREEN, "Layout saved");
+                ui.colored_label(palette.success, "Layout saved");
             }
         }
     });
