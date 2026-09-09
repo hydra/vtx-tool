@@ -12,7 +12,8 @@
 //! here, and every caller elsewhere in the app, takes a `&Palette` (from
 //! [`palette`]) rather than re-deriving dark/light mode itself.
 
-use eframe::egui::{Color32, Ui};
+use eframe::egui::{Color32, ThemePreference, Ui};
+use serde::{Deserialize, Serialize};
 
 pub struct Palette {
     pub success: Color32,
@@ -90,5 +91,38 @@ pub fn palette(ui: &Ui) -> &'static Palette {
         &DARK
     } else {
         &LIGHT
+    }
+}
+
+/// The user's persisted theme choice (see `AppSettings::theme`). Mirrors
+/// `egui::ThemePreference` one-to-one -- a separate type only because
+/// `ThemePreference` itself doesn't implement `Serialize`/`Deserialize`
+/// without enabling egui's own `serde` cargo feature, which nothing else
+/// in this app needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeChoice {
+    Light,
+    Dark,
+    #[default]
+    Auto,
+}
+
+impl From<ThemeChoice> for ThemePreference {
+    fn from(choice: ThemeChoice) -> Self {
+        match choice {
+            ThemeChoice::Light => ThemePreference::Light,
+            ThemeChoice::Dark => ThemePreference::Dark,
+            ThemeChoice::Auto => ThemePreference::System,
+        }
+    }
+}
+
+impl From<ThemePreference> for ThemeChoice {
+    fn from(preference: ThemePreference) -> Self {
+        match preference {
+            ThemePreference::Light => ThemeChoice::Light,
+            ThemePreference::Dark => ThemeChoice::Dark,
+            ThemePreference::System => ThemeChoice::Auto,
+        }
     }
 }

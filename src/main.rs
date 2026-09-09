@@ -173,6 +173,8 @@ fn main() -> eframe::Result<()> {
                 style.visuals.indent_has_left_vline = false;
                 style.spacing.scroll = eframe::egui::style::ScrollStyle::solid();
             });
+            cc.egui_ctx
+                .set_theme(eframe::egui::ThemePreference::from(initial_settings.theme));
 
             Ok(Box::new(app::App::new(
                 shared.clone(),

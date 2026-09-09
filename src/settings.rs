@@ -1,5 +1,6 @@
 use crate::calibration_engine;
 use crate::power_meter::PowerMeterKind;
+use crate::theme::ThemeChoice;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -28,6 +29,8 @@ pub struct AppSettings {
     pub vtx_table_path: String,
     #[serde(default = "default_warm_up_max_secs")]
     pub warm_up_max_secs: u32,
+    #[serde(default)]
+    pub theme: ThemeChoice,
 }
 
 impl Default for AppSettings {
@@ -39,6 +42,7 @@ impl Default for AppSettings {
             attenuation_db: default_attenuation_db(),
             vtx_table_path: String::new(),
             warm_up_max_secs: default_warm_up_max_secs(),
+            theme: ThemeChoice::default(),
         }
     }
 }

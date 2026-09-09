@@ -7,6 +7,7 @@ use crate::pages::vtx_table::VtxTablePageState;
 use crate::power_meter::PowerMeterKind;
 use crate::settings::AppSettings;
 use crate::state::SharedHandles;
+use crate::theme;
 use crate::vtxtable::{VtxSelectionState, VtxTableConfig};
 use crate::worker::{Command, SharedSweep};
 use eframe::egui;
@@ -179,7 +180,8 @@ impl eframe::App for App {
                     });
                 },
                 |ui| {
-                    let mut preference = ui.ctx().options(|opt| opt.theme_preference);
+                    let previous = ui.ctx().options(|opt| opt.theme_preference);
+                    let mut preference = previous;
                     egui::ComboBox::from_id_salt("theme_preference")
                         .selected_text(theme_preference_label(preference))
                         .show_ui(ui, |ui| {
@@ -195,7 +197,12 @@ impl eframe::App for App {
                                 );
                             }
                         });
-                    ui.ctx().set_theme(preference);
+                    if preference != previous {
+                        ui.ctx().set_theme(preference);
+                        let mut settings = AppSettings::load();
+                        settings.theme = theme::ThemeChoice::from(preference);
+                        let _ = settings.save();
+                    }
                 },
             );
         });
