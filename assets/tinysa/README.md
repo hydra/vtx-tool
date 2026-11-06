@@ -239,7 +239,14 @@ no error or warning.
 - Channel Power results are read with the undocumented `channel [1-3]` command
   (`channel[2] : 12.4\r\n`, or just `12.4\r\n` for one channel), in dBm including `ext_gain`.
   Values update once per sweep; `waitscan 2` then `channel 2` then `resume` gives a fresh reading
-  (verified on the device).
+  (verified on the device). `channel` keeps reporting the last results after Channel Power mode is
+  left (`channel_power[]` is only written in the `M_CP` block), so to confirm the mode is active,
+  compare it with the host computation from the same paused sweep.
+- `ext_gain` is subtracted inside the RSSI correction (`sa_core.c`, `correct_RSSI`), so `data`,
+  `channel` and the screen all include it. `menu 8 8 4` / `reset_settings()` do not change it.
+- With no signal at the input the measured level sits at a fixed floor: `data 2` returns exactly
+  the same values on every sweep, and changing `attenuate` shifts them by exactly the attenuation.
+  This is not a stale trace. Observed on the device (5.77–5.83 GHz, RBW 850 kHz, VTX off).
 - The settings panel colour shows auto vs manual: green = user-set, normal text colour = auto.
   `ultra`, `lna`, `spur`, VBW, measurement mode and multi-band cannot be queried over USB; a
   `capture` of the screen is the only way to read them remotely.

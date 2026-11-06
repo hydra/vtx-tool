@@ -59,15 +59,22 @@ a built-in VTX table, putting on onus on the user to use one that complies with 
 * Manual calibration mode for hand-tuning individual DAC values, with live detector feedback.
 * Live power, temperature and calibration status graphs during a sweep.
 * VTX table editor -- bands, power levels.
-* Support for external RF power meters (e.g. ImmersionRC).
+* Support for external RF power meters (e.g. tinySA Ultra, ImmersionRC).
 * Persistent VTX table storage, with load/save support.
 * MSP displayport OSD overlay while calibrating.
 * Cross-platform desktop UI (built with `egui` / `eframe`).
 
 ## Supported power meters
 
-* ImmersionRC power meter V1 (tested) - Not recommended, since it only has one 5800Mhz calibration point.
-* ORQA / ImmersionRC power meter V2 (in-progress) - Recommended, since it has calibration points from 5600-6000Mhz at 50Mhz steps.
+* tinySA Ultra (tested, `--meter-kind tinysa-ultra`, the default) - Recommended. The tool puts it in
+  Channel Power mode, retunes it to each calibration frequency and measures the middle 20Mhz channel, so
+  VTX oscillator drift does not affect readings and the tinySA's screen shows the same value as the tool.
+  Any frequency up to 6000Mhz can be measured. Use an external attenuator (e.g. 30dB) and enter it as the
+  attenuation; the tool keeps the tinySA's `ext_gain` in sync with it.
+* ImmersionRC power meter V1 (tested) - Out of production. Not recommended, since it only has one 5800Mhz
+  calibration point.
+* ImmersionRC power meter V2 (in-progress) - Out of production. Has calibration points from 5600-6000Mhz
+  at 50Mhz steps. Its replacement, the ORQA power meter V2, is not recommended.
 
 Other power meters can be added fairly easily as required. pull requests welcome!
 
