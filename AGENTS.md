@@ -35,7 +35,13 @@ Follow the rules in `assets/agents/rules/`:
 - `assets/agents/rules/error-handling.md`
 - `assets/agents/rules/performance.md`
 
-## TinySA
+## Device protocols
 
-- Before changing any code related to the TinySA, check `assets/tinysa/README.md`. It documents
-  the verified TinySA USB protocol, including where the official documentation is wrong.
+Before talking to, or changing code for, any of the external devices, read the source of truth
+for its protocol first:
+
+| Device | Protocol source |
+|--------|-----------------|
+| VTX (MSP over serial) | `src/msp.rs` |
+| RF power meters (ImmersionRC V1/V2 and generic meters) | `src/power_meter.rs` — command set, baud rate, and the minimum gap between commands |
+| TinySA | `assets/tinysa/README.md` — verified USB protocol, including where the official documentation is wrong; reproducible with `support/tinysa/cli_verify.rs` |

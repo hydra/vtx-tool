@@ -116,6 +116,8 @@ Source: `main.c` `my_atoi`, `my_atoui`, `my_atof`.
 
 - Frequencies (`my_atoui`): unsigned, optional `k`/`M`/`G` suffix, decimals allowed with a
   suffix (`5.8G`, `0.1M`). Also accepts `0x`/`0o`/`0b` radix prefixes (undocumented).
+- Suffixes are **case-sensitive**: `K` is not recognised and is silently ignored, so
+  `hop 5810656K 2` measures at 5 810 656 Hz (5.8 MHz), not 5.81 GHz. Observed on the device.
 - Integers (`my_atoi`): optional sign, `k`/`M`/`G` suffix, **no decimals** (`977.5M` parses as
   `977` then stops — wrong value, no error).
 - Floats (`my_atof`): decimal point or comma, exponent, suffixes `k M G m u n p`.
@@ -179,12 +181,68 @@ Source: `main.c` `my_atoi`, `my_atoui`, `my_atof`.
 | `trace`      | `dBm\|dBmV\|dBuV\|V\|W\|store\|clear\|subtract` | Units: `dBm\|dBmV\|dBuV\|RAW\|V\|Vpp\|W\|dBV`. Trace ops: `trace [n] copy\|freeze\|subtract\|view\|value ...`; `store`/`clear` do not exist. Ultra has 4 traces. Query output `{n}: {unit} {reflevel} {scale} \r\n` (verified). |
 | `trigger`    | level always in dBm | level is in the **currently selected unit** (converted with `to_dBm()`). A level sets trigger mode to `normal` if it was `auto`. |
 | `selftest`   | `selftest 0 0..9` | `selftest {test#} [arg]` (usage text says `1-3`). |
-| `capture`    | 320×240, 2 bytes/pixel | Ultra screen is **480×320**, 2 bytes/pixel (307200 bytes) then `ch> `. With any argument the Ultra sends RLE8-compressed data (NanoVNA-D format). Byte order not verified. |
+| `capture`    | 320×240, 2 bytes/pixel | Ultra screen is **480×320**, 2 bytes/pixel (307200 bytes) then `ch> `. With any argument the Ultra sends RLE8-compressed data (NanoVNA-D format). Pixels are RGB565, **high byte first** (decoding the capture this way renders the screen correctly). |
 | `bulk`/`fill`| frame ends with `\r\n` | frame is `{name}\r\n` + x,y,w,h (int16 LE) + payload, then **`ch> `** (not `\r\n`). Ultra also sends `rle8` and `scrl` frames; `refresh off\|on\|rle`. |
 | `sweep`      | — | also accepts `normal\|precise\|fast\|noise` (step delay) and `go\|abort`. |
 | `resume`     | no args | optional `resume {n}` sweeps `n` times then pauses. |
 | `abort`      | — | when `abort on` is set, mutex commands return immediately instead of waiting for completion. |
 | `reset`      | — | `reset dfu` reboots into DFU mode. |
+
+### ULTRA mode must be on for any measurement above ~900 MHz (Ultra)
+
+The signal path is chosen per frequency in `sa_core.c` (`signal_path = PATH_ULTRA` only when
+`config.ultra` is set). With ULTRA off, a frequency above the normal range is still "measured",
+but through the low path, which only sees a leaked/attenuated fraction of the signal. There is
+no error or warning.
+
+- `sweep` clamps frequencies to the current maximum, which exposes the problem: with ULTRA off,
+  `sweep 5600M 6000M` results in `900000000 900000000 450`. Observed on the device.
+- **Multi-band mode hides it**: band edges entered in the UI (`KM_BAND_START`/`KM_BAND_END` in
+  `ui.c`) are not clamped, so the screen can show a 5.6–6.0 GHz band with a plausible-looking
+  peak while ULTRA is off. Observed on the device: a 5.81 GHz carrier read −26.7 dBm (multi-band,
+  ULTRA off, 30 dB attenuation) and −51 dBm (normal sweep, ULTRA off, 0 dB attenuation), versus
+  −19.1 dBm with ULTRA on. A reference meter read −20 to −23 dBm throughout.
+- `hop` does not check either; it measures through whatever path `config.ultra` selects.
+- `ultra` has no query form, so client code cannot read the state; send `ultra on` explicitly
+  before measuring above ~900 MHz. It is not persisted unless followed by `saveconfig`.
+- LEVEL CAL (`calibrate()`) saves and restores `config.ultra`, so it does not change it.
+
+### Saving and restoring measurement state
+
+- `save {0..4}` stores the whole `setting_t` struct in flash; `recall {0..4}` / `load {0..4}`
+  restore it (`caldata_recall()` in `flash.c` also recalculates the frequency table). Slot 0 is
+  the power-on preset.
+- A preset includes settings that have **no dedicated CLI command**: the measurement mode (e.g.
+  Channel Power), VBW, multi-band mode and band table. It also includes sweep range, RBW,
+  attenuation (and whether it is auto), `ext_gain`, `repeat`, spur, LNA, trace scale/reference
+  level.
+- Settings without a dedicated command can still be set with the generic `menu` command, which
+  invokes menu items by 1-based position (`cmd_menu` in `main.c`). When invoked this way, keypads
+  do not wait for input (`if (in_menu_command) return;` in `ui_process_keypad()`, `ui.c`), so set
+  the values afterwards with normal commands. Menu positions depend on the firmware build.
+  Verified on the device (firmware `7378eb8`):
+  - `menu 8 8 4` = MEASURE → MORE → CHANNEL POWER. Its callback (`menu_measure_acb`, case
+    `M_CP`) calls `reset_settings()` first, which resets sweep range, attenuation, RBW, VBW,
+    repeat, spur and multi-band (not `ext_gain`), so it must be sent **before** those settings.
+    The channel width is the sweep span / 3.
+  - `menu 3 8 5` = FREQUENCY → VBW → 0.33 RBW (`vbwsel_x100` = 3). Item 1 is AUTO, items 2–6
+    are 0.01, 0.03, 0.10, 0.33, 1.00 × RBW (label = 1 / `vbwsel_x100`).
+- ULTRA (`config.ultra`) is **not** part of a preset. A recalled preset restores its sweep range
+  without clamping, so send `ultra on` **before** `recall` (see the section above).
+- Channel power can be computed on the host without Channel Power mode, using the firmware's
+  own formula (`sa_core.c`, `M_CP` block): for the points `i` inside the channel,
+  `CP_mW = Σ 10^(dBm_i/10) × (point_spacing_Hz / RBW_Hz)`, where `dBm_i` comes from `data 2`
+  (`measured[TRACE_ACTUAL]`, in the current unit, so use `trace dBm`), point frequencies from
+  `frequencies` and RBW from the `rbw` query. Verified on the device: the host computation over
+  each third of the span matched `channel` to within 0.03 dB on all three channels. Use
+  `frequencies` to check the sweep really covers the expected range (multi-band/ULTRA traps).
+- Channel Power results are read with the undocumented `channel [1-3]` command
+  (`channel[2] : 12.4\r\n`, or just `12.4\r\n` for one channel), in dBm including `ext_gain`.
+  Values update once per sweep; `waitscan 2` then `channel 2` then `resume` gives a fresh reading
+  (verified on the device).
+- The settings panel colour shows auto vs manual: green = user-set, normal text colour = auto.
+  `ultra`, `lna`, `spur`, VBW, measurement mode and multi-band cannot be queried over USB; a
+  `capture` of the screen is the only way to read them remotely.
 
 ### Commands present in firmware but not on the wiki (Ultra build)
 
@@ -231,6 +289,7 @@ scanraw 5800M 5810M 4  (hex, after the echoed command line)
 ## Recommendations for client code
 
 - Terminate commands with `\r`; read until the `ch> ` prompt; discard the echoed line.
+- Send `ultra on` before measuring above ~900 MHz; never rely on the UI state.
 - Do not use `freq` to tune; use `sweep cw {freq}` or `hop {freq}`.
 - For single-frequency power readings, `hop {freq} 2` is the simplest: one line, dBm, no state
   change except pausing/resuming the sweep.
