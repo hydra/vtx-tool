@@ -34,3 +34,8 @@ Follow the rules in `assets/agents/rules/`:
 - `assets/agents/rules/engineering-principles.md`
 - `assets/agents/rules/error-handling.md`
 - `assets/agents/rules/performance.md`
+
+## TinySA
+
+- Before changing any code related to the TinySA, check `assets/tinysa/README.md`. It documents
+  the verified TinySA USB protocol, including where the official documentation is wrong.
