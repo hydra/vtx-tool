@@ -66,11 +66,11 @@ a built-in VTX table, putting on onus on the user to use one that complies with 
 
 ## Supported power meters
 
-* tinySA Ultra (tested, `--meter-kind tinysa-ultra`, the default) - Recommended. The tool puts it in
-  Channel Power mode, retunes it to each calibration frequency and measures the middle 20Mhz channel, so
-  VTX oscillator drift does not affect readings and the tinySA's screen shows the same value as the tool.
-  Any frequency up to 6000Mhz can be measured. Use an external attenuator (e.g. 30dB) and enter it as the
-  attenuation; the tool keeps the tinySA's `ext_gain` in sync with it.
+* tinySA Ultra (tested, `--meter-kind tinysa-ultra`, the default) - Recommended. The tool retunes it to
+  each calibration frequency and repeatedly scans 25 points at that one frequency (zero span, 850kHz RBW),
+  reporting a moving average of the peak of the last 10 scans. Any frequency up to 6000Mhz can be measured.
+  Use an external attenuator (e.g. 30dB) and enter it as the attenuation; the tool keeps the tinySA's
+  `ext_gain` in sync with it, so the tinySA's screen shows the same power as the tool.
 * ImmersionRC power meter V1 (tested) - Out of production. Not recommended, since it only has one 5800Mhz
   calibration point.
 * ImmersionRC power meter V2 (in-progress) - Out of production. Has calibration points from 5600-6000Mhz

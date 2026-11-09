@@ -304,3 +304,153 @@ scanraw 5800M 5810M 4  (hex, after the echoed command line)
 - Do not rely on `scan` start/stop when the device may be in multi-band mode.
 - Treat any response containing `usage:`, `?\r\n`, `exceeds range`, `invalid`, `timeout`,
   `keypad active`, `usb disk mode active` or `firmware update active` as an error.
+
+## Command sequence for power level monitoring
+
+```
+remark disable any measurement mode first
+menu 8 0
+
+ultra on
+
+attenuate 30
+
+remark for direct connection with -30db attenuator
+ext_gain -30
+
+remark decrease scan time by disabling spur removal
+spur off
+
+repeat 1
+
+remark to stop the trace bouncing around on auto mode
+trace reflevel 30
+
+trace 1 view on
+trace 2 view off
+trace 3 view off
+trace 4 view off
+
+freq 5800M
+sweep 5800M 5800M 25
+
+remark verify there are 25 scan frequencies, all using 5800Mhz
+frequencies
+
+resume
+```
+
+example log of the above (including comments)
+
+```
+ch> remark disable any measurement mode first
+too many arguments, max 4
+remark?
+ch> menu 8 0
+ch>
+?
+ch> ultra on
+ch>
+?
+ch> attenuate 30
+ch>
+?
+ch> remark for direct connection with -30db attenua
+too many arguments, max 4
+remark?
+ch> ext_gain -30
+ch>
+?
+ch> remark decrease scan time by disabling spur rem
+too many arguments, max 4
+remark?
+ch> spur off
+ch>
+?
+ch> repeat 1
+ch>
+?
+ch> remark to stop the trace bouncing around on aut
+too many arguments, max 4
+remark?
+ch> trace reflevel 30
+ch>
+?
+ch> trace 1 view on
+ch> trace 2 view off
+ch> trace 3 view off
+ch> trace 4 view off
+ch>
+?
+ch> freq 5800M
+ch> sweep 5800M 5800M 25
+ch>
+?
+ch> remark verify there are 25 scan frequencies, al
+too many arguments, max 4
+remark?
+ch> frequencies
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+5800000000
+ch>
+?
+ch> resume
+ch>
+```
+
+after the setup issue the `pause`, then `scan` then `marker` commands to get the max power level recorded over the points
+
+example log:
+```
+ch> pause
+ch> scan
+ch> marker
+1 10 5800000000 1.65e+01
+ch> scan
+ch> marker
+1 14 5800000000 1.50e+01
+ch>
+```
+
+### Notes on the sequence above (verified in source and on the device)
+
+- `menu 8 0` does **not** disable the measurement mode: `cmd_menu` calls `menu_invoke(0 - 1)`
+  and `current_menu_item()` (`ui.c`) returns `NULL` for a negative index, so the second item is
+  silently ignored and only the MEASURE menu is opened. MEASURE → OFF is `menu 8 1`
+  (`menu_measure[]` in `ui.c`, item 1 is `M_OFF`). Unlike Channel Power, selecting OFF does not
+  call `reset_settings()`.
+- `freq 5800M` only pauses the sweep (see the `freq` mismatch above); `sweep 5800M 5800M 25`
+  is what sets the frequency.
+- The peak can be read either from `marker` (with a peak-tracking marker) or by taking the
+  maximum of `data 2`. Both give the same value, but on the device `scan` + `data 2` took
+  ~17 ms against ~37 ms for `scan` + `marker`, `marker` prints only three significant digits
+  (`%.2e`), and once it lagged one scan behind `data 2`. `data 2` also does not depend on how
+  the marker is configured. The application uses `data 2`.
+- `scan` and `data` are `CMD_WAIT_MUTEX` commands, executed by the sweep thread. A single
+  `scan` of 25 points takes ~6 ms and `data 2` ~2 ms, but a command that arrives while the
+  sweep thread is redrawing the screen waits for it, taking ~120 ms. Scanning back to back
+  at a 20 ms interval achieved 20–40 scans per second, not 50.
+- The first `scan` after a settings change (e.g. `ext_gain`) takes ~150 ms.

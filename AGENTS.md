@@ -44,4 +44,4 @@ for its protocol first:
 |--------|-----------------|
 | VTX (MSP over serial) | `src/msp.rs` |
 | RF power meters (ImmersionRC V1/V2 and generic meters) | `src/power_meter.rs` — command set, baud rate, and the minimum gap between commands |
-| TinySA | `assets/tinysa/README.md` — verified USB protocol, including where the official documentation is wrong; reproducible with `support/tinysa/cli_verify.rs`. The application's driver is `src/power_meter/tinysa.rs` |
+| TinySA | `assets/tinysa/README.md` — verified USB protocol, including where the official documentation is wrong; reproducible with `support/tinysa/cli_verify.rs`. The application's driver is `src/power_meter/tinysa.rs` and `src/power_meter/tinysa/` |
