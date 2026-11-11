@@ -44,7 +44,7 @@ pub(super) struct Device {
 }
 
 impl Device {
-    pub(super) fn open(path: &str, attenuation_db: f32, center_mhz: u32) -> Result<Self> {
+    pub(super) fn open(path: &str, external_attenuation_db: f32, center_mhz: u32) -> Result<Self> {
         let mut device = Self {
             shell: Shell::open(path)?,
         };
@@ -53,15 +53,19 @@ impl Device {
         for command in MEASUREMENT_SETUP {
             device.execute(command)?;
         }
-        device.set_external_attenuation_db(attenuation_db)?;
+        device.set_external_attenuation_db(external_attenuation_db)?;
         device.tune(center_mhz)?;
         Ok(device)
     }
 
-    /// The device then compensates for the attenuation itself, so its screen shows the
-    /// same power as the application.
-    pub(super) fn set_external_attenuation_db(&mut self, attenuation_db: f32) -> Result<()> {
-        self.execute(&format!("ext_gain {:.2}", -attenuation_db))
+    /// The tinySA compensates for external gain itself, in every reading it reports and on
+    /// its screen, so an external attenuator is entered as a negative external gain.
+    pub(super) fn set_external_attenuation_db(
+        &mut self,
+        external_attenuation_db: f32,
+    ) -> Result<()> {
+        let external_gain_db = 0.0 - external_attenuation_db;
+        self.execute(&format!("ext_gain {external_gain_db:.2}"))
     }
 
     /// The sweep is verified because multi-band mode and ULTRA being off both ignore or

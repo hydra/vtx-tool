@@ -4,7 +4,7 @@ use crate::power_meter::PowerMeterKind;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-const DEFAULT_ATTENUATION_DB: f32 = 30.0;
+const DEFAULT_EXTERNAL_ATTENUATION_DB: f32 = 30.0;
 const DEFAULT_UPDATE_HZ: f64 = 1.0;
 
 #[derive(Debug, Clone)]
@@ -26,7 +26,7 @@ pub struct VtxStatus {
 pub struct MeterState {
     pub port_state: PortState,
     pub kind: PowerMeterKind,
-    pub attenuation_db: f32,
+    pub external_attenuation_db: f32,
     pub update_hz: f64,
     pub pre_sweep_update_hz: Option<f64>,
     pub last_dbm: Option<f32>,
@@ -39,7 +39,7 @@ impl Default for MeterState {
         Self {
             port_state: PortState::Disconnected,
             kind: PowerMeterKind::default(),
-            attenuation_db: DEFAULT_ATTENUATION_DB,
+            external_attenuation_db: DEFAULT_EXTERNAL_ATTENUATION_DB,
             update_hz: DEFAULT_UPDATE_HZ,
             pre_sweep_update_hz: None,
             last_dbm: None,

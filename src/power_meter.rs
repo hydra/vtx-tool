@@ -150,19 +150,23 @@ enum MeterLink {
     Line(LineLink),
 }
 
-/// Readings are the power at the source: the external attenuation between the source and
-/// the meter is compensated, by the meter itself where it supports that, so the meter's
-/// own display agrees with the application.
+/// Readings are the power at the source, with the external attenuation between the source
+/// and the meter compensated. The tinySA compensates for it itself, as a negative external
+/// gain, so its readings are used as they are. ImmersionRC meters only apply their own
+/// attenuation setting to their display, not to their serial readings, so the application
+/// adds it.
 pub struct PowerMeter {
     kind: PowerMeterKind,
     link: MeterLink,
-    attenuation_db: f32,
+    external_attenuation_db: f32,
 }
 
 impl PowerMeter {
-    pub fn open(kind: PowerMeterKind, path: &str, attenuation_db: f32) -> Result<Self> {
+    pub fn open(kind: PowerMeterKind, path: &str, external_attenuation_db: f32) -> Result<Self> {
         let link = match kind {
-            PowerMeterKind::TinySaUltra => MeterLink::TinySa(TinySa::open(path, attenuation_db)?),
+            PowerMeterKind::TinySaUltra => {
+                MeterLink::TinySa(TinySa::open(path, external_attenuation_db)?)
+            }
             PowerMeterKind::ImmersionRcV1
             | PowerMeterKind::ImmersionRcV2
             | PowerMeterKind::GenericManual
@@ -173,7 +177,7 @@ impl PowerMeter {
         Ok(Self {
             kind,
             link,
-            attenuation_db,
+            external_attenuation_db,
         })
     }
 
@@ -181,15 +185,15 @@ impl PowerMeter {
         self.kind
     }
 
-    pub fn attenuation_db(&self) -> f32 {
-        self.attenuation_db
+    pub fn external_attenuation_db(&self) -> f32 {
+        self.external_attenuation_db
     }
 
-    pub fn set_attenuation_db(&mut self, attenuation_db: f32) -> Result<()> {
+    pub fn set_external_attenuation_db(&mut self, external_attenuation_db: f32) -> Result<()> {
         if let MeterLink::TinySa(tinysa) = &self.link {
-            tinysa.set_external_attenuation_db(attenuation_db)?;
+            tinysa.set_external_attenuation_db(external_attenuation_db)?;
         }
-        self.attenuation_db = attenuation_db;
+        self.external_attenuation_db = external_attenuation_db;
         Ok(())
     }
 
@@ -199,7 +203,7 @@ impl PowerMeter {
             (
                 MeterLink::Line(line),
                 PowerMeterKind::ImmersionRcV1 | PowerMeterKind::ImmersionRcV2,
-            ) => Ok(line.read_dbm_immersionrc(timeout)? + self.attenuation_db),
+            ) => Ok(line.read_dbm_immersionrc(timeout)? + self.external_attenuation_db),
             (MeterLink::Line(_), kind) => {
                 log::warn!(target: "meter", "read_dbm not implemented for {} -- protocol unknown", kind.name());
                 bail!(
@@ -258,7 +262,7 @@ impl PowerMeter {
                 let peak_dbm = line
                     .parse::<f32>()
                     .map_err(|e| anyhow::anyhow!("meter replied '{line}' (not a number): {e}"))?;
-                Ok(peak_dbm + self.attenuation_db)
+                Ok(peak_dbm + self.external_attenuation_db)
             }
             (_, kind) => {
                 log::warn!(target: "meter", "read_peak_dbm not implemented for {} -- only confirmed for ImmersionRC V2", kind.name());

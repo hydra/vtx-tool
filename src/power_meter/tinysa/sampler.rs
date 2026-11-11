@@ -16,7 +16,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Request {
     Tune { center_mhz: u32 },
-    SetExternalAttenuation { attenuation_db: f32 },
+    SetExternalAttenuation { external_attenuation_db: f32 },
 }
 
 struct PendingRequest {
@@ -184,9 +184,9 @@ fn run(mut device: Device, state: &Mutex<SamplerState>, requests: &Receiver<Pend
 fn carry_out(device: &mut Device, state: &Mutex<SamplerState>, request: Request) -> Result<()> {
     match request {
         Request::Tune { center_mhz } => device.tune(center_mhz)?,
-        Request::SetExternalAttenuation { attenuation_db } => {
-            device.set_external_attenuation_db(attenuation_db)?
-        }
+        Request::SetExternalAttenuation {
+            external_attenuation_db,
+        } => device.set_external_attenuation_db(external_attenuation_db)?,
     }
     lock(state).samples.clear();
     Ok(())

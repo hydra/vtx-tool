@@ -226,8 +226,9 @@ pub fn spawn(
                                 meter_state.power_history.clear();
                             }
                             ctx.request_repaint();
-                            let attenuation_db = shared.meter.lock().unwrap().attenuation_db;
-                            match PowerMeter::open(meter_kind, &port, attenuation_db) {
+                            let external_attenuation_db =
+                                shared.meter.lock().unwrap().external_attenuation_db;
+                            match PowerMeter::open(meter_kind, &port, external_attenuation_db) {
                                 Ok(m) => {
                                     debug!(target: "meter", "opened {port} ({})", meter_kind.name());
                                     meter = Some(m);
@@ -1125,22 +1126,24 @@ pub fn spawn(
                 let contact_stale = meter_last_seen
                     .map(|t| t.elapsed() >= READY_WINDOW)
                     .unwrap_or(true);
-                let wanted_attenuation_db = shared.meter.lock().unwrap().attenuation_db;
-                let attenuation_changed = m.attenuation_db() != wanted_attenuation_db;
+                let wanted_external_attenuation_db =
+                    shared.meter.lock().unwrap().external_attenuation_db;
+                let external_attenuation_changed =
+                    m.external_attenuation_db() != wanted_external_attenuation_db;
                 let command_allowed = last_meter_command.elapsed() >= meter_command_gap;
-                if command_allowed && attenuation_changed {
-                    let result = m.set_attenuation_db(wanted_attenuation_db);
+                if command_allowed && external_attenuation_changed {
+                    let result = m.set_external_attenuation_db(wanted_external_attenuation_db);
                     last_meter_command = Instant::now();
                     match result {
                         Ok(()) => {
-                            debug!(target: "meter", "Attenuation applied. attenuation_db: {wanted_attenuation_db:.1}")
+                            debug!(target: "meter", "External attenuation applied. external_attenuation_db: {wanted_external_attenuation_db:.1}")
                         }
                         Err(e) if is_hard_meter_error(&e) => {
                             error!(target: "meter", "power meter link error, disconnecting: {e}");
                             meter_link_lost = true;
                         }
                         Err(e) => {
-                            error!(target: "meter", "Failed to apply attenuation. attenuation_db: {wanted_attenuation_db:.1}, error: '{e}'")
+                            error!(target: "meter", "Failed to apply external attenuation. external_attenuation_db: {wanted_external_attenuation_db:.1}, error: '{e}'")
                         }
                     }
                 } else if command_allowed && (read_due || contact_stale) {
@@ -1152,7 +1155,7 @@ pub fn spawn(
                             Ok(dbm) => {
                                 meter_last_seen = Some(Instant::now());
                                 let mw = 10f32.powf(dbm / 10.0);
-                                debug!(target: "meter", "Power read. dbm: {dbm:.2}, mw: {mw:.6}, attenuation_db: {:.1}", m.attenuation_db());
+                                debug!(target: "meter", "Power read. dbm: {dbm:.2}, mw: {mw:.6}, external_attenuation_db: {:.1}", m.external_attenuation_db());
                                 let elapsed = start.elapsed().as_secs_f64();
                                 let mut meter_state = shared.meter.lock().unwrap();
                                 meter_state.last_dbm = Some(dbm);
@@ -1203,17 +1206,17 @@ pub fn spawn(
 
             if meter.is_none() {
                 if let Some(path) = meter_port_path.clone() {
-                    let (is_lost, kind, attenuation_db) = {
+                    let (is_lost, kind, external_attenuation_db) = {
                         let meter_state = shared.meter.lock().unwrap();
                         (
                             meter_state.port_state == PortState::LostCommunication,
                             meter_state.kind,
-                            meter_state.attenuation_db,
+                            meter_state.external_attenuation_db,
                         )
                     };
                     if is_lost && meter_last_reconnect_attempt.elapsed() >= RECONNECT_INTERVAL {
                         meter_last_reconnect_attempt = Instant::now();
-                        match PowerMeter::open(kind, &path, attenuation_db) {
+                        match PowerMeter::open(kind, &path, external_attenuation_db) {
                             Ok(m) => {
                                 debug!(target: "meter", "reopened {path} after lost communication");
                                 meter = Some(m);

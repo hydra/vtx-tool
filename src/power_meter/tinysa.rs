@@ -130,9 +130,10 @@ impl TinySa {
         self.sampler.request(Request::Tune { center_mhz })
     }
 
-    pub fn set_external_attenuation_db(&self, attenuation_db: f32) -> Result<()> {
-        self.sampler
-            .request(Request::SetExternalAttenuation { attenuation_db })
+    pub fn set_external_attenuation_db(&self, external_attenuation_db: f32) -> Result<()> {
+        self.sampler.request(Request::SetExternalAttenuation {
+            external_attenuation_db,
+        })
     }
 }
 

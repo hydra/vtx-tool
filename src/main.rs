@@ -36,8 +36,8 @@ struct Args {
     #[arg(long, value_parser = power_meter::parse_cli)]
     meter_kind: Option<PowerMeterKind>,
 
-    #[arg(long)]
-    attenuation: Option<f32>,
+    #[arg(long, alias = "attenuation")]
+    external_attenuation: Option<f32>,
 
     #[arg(long, default_value = "debug")]
     log_level: LevelFilter,
@@ -93,8 +93,8 @@ fn main() -> eframe::Result<()> {
     if let Some(k) = args.meter_kind {
         initial_settings.meter_kind = k;
     }
-    if let Some(a) = args.attenuation {
-        initial_settings.attenuation_db = a;
+    if let Some(a) = args.external_attenuation {
+        initial_settings.external_attenuation_db = a;
     }
     if let Some(t) = &args.vtx_table {
         initial_settings.vtx_table_path = t.clone();
@@ -105,7 +105,7 @@ fn main() -> eframe::Result<()> {
     {
         let mut meter = shared.meter.lock().unwrap();
         meter.kind = initial_meter_kind;
-        meter.attenuation_db = initial_settings.attenuation_db;
+        meter.external_attenuation_db = initial_settings.external_attenuation_db;
     }
     let (initial_vtx_table, vtx_table_ready_at_startup) =
         if initial_settings.vtx_table_path.is_empty() {

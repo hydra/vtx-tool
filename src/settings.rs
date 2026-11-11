@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 const SETTINGS_FILE: &str = "settings.json";
 
-fn default_attenuation_db() -> f32 {
+fn default_external_attenuation_db() -> f32 {
     30.0
 }
 
@@ -23,8 +23,8 @@ pub struct AppSettings {
     pub meter_port: String,
     #[serde(default)]
     pub meter_kind: PowerMeterKind,
-    #[serde(default = "default_attenuation_db")]
-    pub attenuation_db: f32,
+    #[serde(default = "default_external_attenuation_db", alias = "attenuation_db")]
+    pub external_attenuation_db: f32,
     #[serde(default)]
     pub vtx_table_path: String,
     #[serde(default = "default_warm_up_max_secs")]
@@ -39,7 +39,7 @@ impl Default for AppSettings {
             vtx_port: String::new(),
             meter_port: String::new(),
             meter_kind: PowerMeterKind::default(),
-            attenuation_db: default_attenuation_db(),
+            external_attenuation_db: default_external_attenuation_db(),
             vtx_table_path: String::new(),
             warm_up_max_secs: default_warm_up_max_secs(),
             theme: ThemeChoice::default(),

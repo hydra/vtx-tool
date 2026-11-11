@@ -69,8 +69,9 @@ a built-in VTX table, putting on onus on the user to use one that complies with 
 * tinySA Ultra (tested, `--meter-kind tinysa-ultra`, the default) - Recommended. The tool retunes it to
   each calibration frequency and repeatedly scans 25 points at that one frequency (zero span, 850kHz RBW),
   reporting a moving average of the peak of the last 10 scans. Any frequency up to 6000Mhz can be measured.
-  Use an external attenuator (e.g. 30dB) and enter it as the attenuation; the tool keeps the tinySA's
-  `ext_gain` in sync with it, so the tinySA's screen shows the same power as the tool.
+  Use an external attenuator (e.g. 30dB) and enter it as the 'External attenuation'; the tool sets the
+  tinySA's `ext_gain` to the negative of it (e.g. -30dB), so the tinySA's screen and its readings show
+  the same power as the tool.
 * ImmersionRC power meter V1 (tested) - Out of production. Not recommended, since it only has one 5800Mhz
   calibration point.
 * ImmersionRC power meter V2 (in-progress) - Out of production. Has calibration points from 5600-6000Mhz
@@ -89,10 +90,10 @@ Options:
       --vtx-port <VTX_PORT>
       --meter-port <METER_PORT>
       --meter-kind <METER_KIND>
-      --attenuation <ATTENUATION>
-      --log-level <LOG_LEVEL>      [default: debug]
+      --external-attenuation <EXTERNAL_ATTENUATION>
+      --log-level <LOG_LEVEL>                        [default: debug]
       --vtx-table <VTX_TABLE>
-  -h, --help                       Print help
+  -h, --help                                         Print help
 ```
 
 If `--vtx-port`, `--meter-port` and `--meter-kind` are all supplied, `vtx-tool` connects to both

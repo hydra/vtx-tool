@@ -23,7 +23,7 @@ const CANDIDATE_HZ: &[(f64, &str)] = &[
     (0.5, "0.5 Hz (2 seconds)"),
 ];
 
-const METER_OFFSET_TOOLTIP: &str = "Adjust to match any external attenuators. For ImmersionRC V1 power meters set this to the value of the external attenuator AND set the same value on the power meter itself.";
+const EXTERNAL_ATTENUATION_TOOLTIP: &str = "The total attenuation of any external attenuators between the VTX and the power meter, so that readings show the VTX's output power. For ImmersionRC V1 power meters also set the same attenuation on the power meter itself. For the tinySA Ultra the tool sets the meter's external gain to the negative of this value.";
 
 // Reserved for the Slider's own value/drag-value text plus grid/frame spacing,
 // so the widened rail doesn't push the row past the group's edge.
@@ -579,12 +579,12 @@ pub fn show(
 
     ui.horizontal(|ui| {
         ui.label("Update frequency:");
-        let (mut hz, max_hz, mut atten_db) = {
+        let (mut hz, max_hz, mut external_attenuation_db) = {
             let meter = shared.meter.lock().unwrap();
             (
                 meter.update_hz,
                 meter.kind.max_update_hz() as f64,
-                meter.attenuation_db,
+                meter.external_attenuation_db,
             )
         };
         let selected_label = CANDIDATE_HZ
@@ -602,20 +602,20 @@ pub fn show(
         shared.meter.lock().unwrap().update_hz = hz;
 
         ui.separator();
-        ui.label("Meter offset:")
-            .on_hover_text(METER_OFFSET_TOOLTIP);
+        ui.label("External attenuation:")
+            .on_hover_text(EXTERNAL_ATTENUATION_TOOLTIP);
         let response = ui
             .add(
-                egui::DragValue::new(&mut atten_db)
+                egui::DragValue::new(&mut external_attenuation_db)
                     .suffix(" dB")
                     .range(-50.0..=100.0)
                     .speed(0.1),
             )
-            .on_hover_text(METER_OFFSET_TOOLTIP);
+            .on_hover_text(EXTERNAL_ATTENUATION_TOOLTIP);
         if response.changed() {
-            shared.meter.lock().unwrap().attenuation_db = atten_db;
+            shared.meter.lock().unwrap().external_attenuation_db = external_attenuation_db;
             let mut settings = AppSettings::load();
-            settings.attenuation_db = atten_db;
+            settings.external_attenuation_db = external_attenuation_db;
             let _ = settings.save();
         }
     });
