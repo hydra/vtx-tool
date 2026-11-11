@@ -101,6 +101,7 @@ pub fn spawn(
         let mut last_meter_command = Instant::now();
         let mut vtx_port_path: Option<String> = None;
         let mut meter_port_path: Option<String> = None;
+        let mut pending_meter_frequency_mhz: Option<u32> = None;
         let mut vtx_last_reconnect_attempt = Instant::now();
         let mut meter_last_reconnect_attempt = Instant::now();
         let mut last_status_query = Instant::now();
@@ -235,6 +236,10 @@ pub fn spawn(
                                     meter_last_seen = None;
                                     meter_port_path = Some(port.clone());
                                     shared.meter.lock().unwrap().port_state = PortState::Ready;
+                                    pending_meter_frequency_mhz = Some(selected_vtx_frequency_mhz(
+                                        &vtx_table,
+                                        &vtx_selection,
+                                    ));
                                     last_meter_read = Instant::now() - Duration::from_secs(1);
                                     last_meter_command = Instant::now() - Duration::from_secs(1);
                                 }
@@ -311,6 +316,8 @@ pub fn spawn(
                     }
 
                     Command::PushVtxConfig => {
+                        pending_meter_frequency_mhz =
+                            Some(selected_vtx_frequency_mhz(&vtx_table, &vtx_selection));
                         if let Some(link) = vtx.as_mut() {
                             let table = vtx_table.lock().unwrap();
                             let payload = vtx_selection
@@ -860,6 +867,12 @@ pub fn spawn(
                         {
                             match msp::decode_vtx_config(&frame.payload) {
                                 Ok(cfg) => {
+                                    let previous_frequency_mhz =
+                                        selected_vtx_frequency_mhz(&vtx_table, &vtx_selection);
+                                    if u32::from(cfg.frequency_mhz) != previous_frequency_mhz {
+                                        pending_meter_frequency_mhz =
+                                            Some(u32::from(cfg.frequency_mhz));
+                                    }
                                     let mut sel = vtx_selection.lock().unwrap();
                                     sel.selected_band = cfg.band;
                                     sel.selected_channel = cfg.channel;
@@ -971,6 +984,8 @@ pub fn spawn(
                 .unwrap_or(false);
             if vtx.is_some() {
                 let mut vtx_state = shared.vtx.lock().unwrap();
+                // Also covers a VTX that is power cycled while its serial port stays open.
+                let communication_established = vtx_ready && !vtx_state.ready;
                 vtx_state.ready = vtx_ready;
                 if vtx_ready {
                     if vtx_state.port_state != PortState::Ready {
@@ -978,6 +993,11 @@ pub fn spawn(
                     }
                 } else if vtx_state.port_state == PortState::Ready {
                     vtx_state.port_state = PortState::LostCommunication;
+                }
+                drop(vtx_state);
+                if communication_established {
+                    pending_meter_frequency_mhz =
+                        Some(selected_vtx_frequency_mhz(&vtx_table, &vtx_selection));
                 }
             }
 
@@ -1131,7 +1151,21 @@ pub fn spawn(
                 let external_attenuation_changed =
                     m.external_attenuation_db() != wanted_external_attenuation_db;
                 let command_allowed = last_meter_command.elapsed() >= meter_command_gap;
-                if command_allowed && external_attenuation_changed {
+                let frequency_to_apply = pending_meter_frequency_mhz.filter(|_| command_allowed);
+                if let Some(frequency_mhz) = frequency_to_apply {
+                    pending_meter_frequency_mhz = None;
+                    // A sweep, including one paused by a VTX reconnect, tunes the meter
+                    // to its own calibration frequencies.
+                    let sweep_active = sweep
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|engine| engine.is_active());
+                    if m.kind().can_set_frequency() && !sweep_active {
+                        meter_link_lost = tune_meter_to_vtx_frequency(m, frequency_mhz);
+                        last_meter_command = Instant::now();
+                    }
+                } else if command_allowed && external_attenuation_changed {
                     let result = m.set_external_attenuation_db(wanted_external_attenuation_db);
                     last_meter_command = Instant::now();
                     match result {
@@ -1222,6 +1256,8 @@ pub fn spawn(
                                 meter = Some(m);
                                 meter_last_seen = None;
                                 shared.meter.lock().unwrap().port_state = PortState::Ready;
+                                pending_meter_frequency_mhz =
+                                    Some(selected_vtx_frequency_mhz(&vtx_table, &vtx_selection));
                                 last_meter_read = Instant::now() - Duration::from_secs(1);
                                 last_meter_command = Instant::now() - Duration::from_secs(1);
                             }
@@ -1236,6 +1272,35 @@ pub fn spawn(
             std::thread::sleep(Duration::from_millis(10));
         }
     });
+}
+
+/// The frequency the tool sets the VTX to, whenever it pushes VTX_CONFIG or answers the VTX's
+/// VTX_CONFIG query, and the one the VTX last reported.
+fn selected_vtx_frequency_mhz(
+    vtx_table: &Mutex<VtxTableConfig>,
+    vtx_selection: &Mutex<VtxSelectionState>,
+) -> u32 {
+    let table = vtx_table.lock().unwrap();
+    let frequency_mhz = vtx_selection.lock().unwrap().frequency_mhz(&table);
+    u32::from(frequency_mhz)
+}
+
+/// Returns whether the meter link was lost.
+fn tune_meter_to_vtx_frequency(meter: &mut PowerMeter, frequency_mhz: u32) -> bool {
+    match meter.set_frequency(frequency_mhz) {
+        Ok(()) => {
+            debug!(target: "meter", "Meter tuned to the VTX frequency. frequency_mhz: {frequency_mhz}");
+            false
+        }
+        Err(e) if is_hard_meter_error(&e) => {
+            error!(target: "meter", "power meter link error, disconnecting: {e}");
+            true
+        }
+        Err(e) => {
+            error!(target: "meter", "Failed to tune the meter to the VTX frequency. frequency_mhz: {frequency_mhz}, error: '{e}'");
+            false
+        }
+    }
 }
 
 /// A meter error that means the link is gone (as opposed to a slow reply or a

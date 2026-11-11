@@ -106,6 +106,14 @@ impl PowerMeterKind {
             },
         }
     }
+
+    pub fn can_set_frequency(self) -> bool {
+        matches!(
+            self.capability(),
+            FrequencyCapability::ProgrammableBand { .. }
+                | FrequencyCapability::FullyProgrammable { .. }
+        )
+    }
 }
 
 impl Default for PowerMeterKind {
