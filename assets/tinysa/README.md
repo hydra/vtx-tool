@@ -454,3 +454,41 @@ ch>
   sweep thread is redrawing the screen waits for it, taking ~120 ms. Scanning back to back
   at a 20 ms interval achieved 20–40 scans per second, not 50.
 - The first `scan` after a settings change (e.g. `ext_gain`) takes ~150 ms.
+
+### Why the application controls the scans
+
+The application pauses the sweep and starts every scan itself (`scan`, then `data 2`), rather
+than leaving the tinySA sweeping and reading what it shows. Three approaches were tried on the
+device (tinySA Ultra, firmware 7378eb8, VTX on 5800 MHz through a 30 dB attenuator):
+
+| Approach | Readings per second | Screen | Outcome |
+|---|---|---|---|
+| Pause, then `scan` + `data 2` per reading (this one) | 20–40 | Paused | Every reading is a complete, new scan. |
+| `scan` + `data 2` + `resume` per reading | ~3.5 | Live | Too slow: every `CMD_WAIT_MUTEX` command waits for the running sweep and screen redraw, so `scan` took ~149 ms and `data 2` ~121 ms. A retune took ~590 ms. |
+| Sweep left running, `marker 1` polled every 50 ms (branch `tinysa-attempt-2`) | ~18 marker updates | Live | Stable at first, then large dips in the averaged reading. |
+
+The continuous-sweep approach fails because the tinySA, not the application, decides when a
+sweep happens:
+
+- The sweep thread also redraws the screen and executes shell commands, so the time between
+  sweeps is irregular. The marker updated mostly every 20–45 ms, with stretches of
+  ~105–125 ms; on the screen, updates come in bursts with stalls in between.
+- Polling more often slows the sweep down: polling every 5 ms saw fewer marker updates than
+  polling every 20 ms, and back-to-back `data 2` commands stopped the sweep altogether (40 of
+  them over 1.3 s returned the same trace). The rate cannot be raised to compensate.
+- A reading cannot be told apart from the previous one: neither `marker` nor `data 2` says
+  which sweep its value came from, and two sweeps can give the same value. A value that stays
+  on screen through a stall is read several times, so during a stall a 500 ms averaging window
+  holds only a few real sweeps, and a single low sweep pulls the average down.
+- Polled back to back, the marker reply sometimes changed twice within 1 ms, so a read can
+  catch the marker partway through an update.
+
+With the application controlling the scans, every reading is exactly one complete scan made
+after the previous reading, the rate is set by the application rather than by the screen
+redraw, and more real readings fall within each averaging window. The cost is that the
+tinySA's screen shows a paused sweep while the application is connected.
+
+The dips are also visible in the waveform on the tinySA's own screen, so they are real
+measurements, not an artefact of the averaging; their cause (the VTX's signal or the tinySA)
+is unknown. Whether, and how often, they occur in paused scanning has not yet been measured
+over a long run.
