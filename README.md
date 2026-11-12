@@ -59,7 +59,7 @@ a built-in VTX table, putting on onus on the user to use one that complies with 
 * Manual calibration mode for hand-tuning individual DAC values, with live detector feedback.
 * Live power, temperature and calibration status graphs during a sweep.
 * VTX table editor -- bands, power levels.
-* Support for external RF power meters (e.g. tinySA Ultra, ImmersionRC).
+* Support for external RF power meters and spectrum analyzers (e.g. tinySA Ultra, ImmersionRC).
 * Persistent VTX table storage, with load/save support.
 * MSP displayport OSD overlay while calibrating.
 * Cross-platform desktop UI (built with `egui` / `eframe`).
@@ -80,6 +80,8 @@ a built-in VTX table, putting on onus on the user to use one that complies with 
 Other power meters can be added fairly easily as required. pull requests welcome!
 
 ## Running from CLI
+
+Run with no arguments to launch the GUI with default settings, or override using arguments as below.
 
 ```
 VTX Tool - RF PA calibration + VTX table tool
