@@ -1,5 +1,20 @@
-//! tinySA Ultra used as a power meter: a zero-span scan of 25 points at the VTX frequency,
-//! repeated at 50 Hz, reporting a moving average of the peak of each scan.
+//! tinySA Ultra used as a power meter: zero-span scans of 25 points at the VTX frequency,
+//! reporting a moving average of the peak of each scan.
+//!
+//! `Shell` handles the command/prompt exchange on the serial port and `Device` runs the
+//! command sequences. `Sampler` moves the `Device` onto its own `tinysa-sampler` thread, which
+//! runs `scan` + `data 2` every 20 ms (20-40 Hz in practice) and keeps the last 2 s of peaks.
+//! The sweep stays paused so every sample is one complete, fresh scan; the README section
+//! "Why the application controls the scans" explains why.
+//!
+//! `TinySa` is called from the worker thread. Reads average the last 10 samples no older than
+//! 1 s and never touch the serial port, so they don't hold up the VTX. Retunes and attenuation
+//! changes go to the sampler thread over a channel, are carried out between scans and
+//! acknowledged, and discard the samples taken before them.
+//!
+//! Timeouts are retried. Any other I/O error stops the sampler and is then returned by every
+//! call, so the worker reconnects. Dropping `TinySa` stops the thread, which resumes the sweep
+//! so the tinySA's screen is live again.
 //!
 //! The protocol is documented, with firmware references, in `assets/tinysa/README.md`.
 
