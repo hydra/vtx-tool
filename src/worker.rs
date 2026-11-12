@@ -97,7 +97,6 @@ pub enum Command {
         mv: i32,
     },
     ManualNext,
-    ExitManual,
     SetPaBoost {
         on: bool,
     },
@@ -508,16 +507,6 @@ pub fn spawn(
                                     }
                                 }
                             }
-                        }
-                    }
-
-                    Command::ExitManual => {
-                        if let Some(engine) = sweep.lock().unwrap().as_mut() {
-                            engine.exit_manual();
-                        }
-                        let mut meter_state = shared.meter.lock().unwrap();
-                        if let Some(prev) = meter_state.pre_sweep_update_hz.take() {
-                            meter_state.update_hz = prev;
                         }
                     }
 

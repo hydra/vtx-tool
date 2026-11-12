@@ -218,46 +218,6 @@ impl PowerMeter {
             }
         }
     }
-
-    pub fn read_peak_dbm(&mut self, timeout: Duration) -> Result<f32> {
-        match (&mut self.link, self.kind) {
-            (MeterLink::ImmersionRc(protocol), PowerMeterKind::ImmersionRcV2) => {
-                let line = protocol.send_and_read_line(b"E\r\n", timeout)?;
-                let peak_dbm = line
-                    .parse::<f32>()
-                    .map_err(|e| anyhow::anyhow!("meter replied '{line}' (not a number): {e}"))?;
-                Ok(peak_dbm + self.external_attenuation_db)
-            }
-            (_, kind) => {
-                log::warn!(target: "meter", "read_peak_dbm not implemented for {} -- only confirmed for ImmersionRC V2", kind.name());
-                bail!(
-                    "read_peak_dbm not implemented for {} (only confirmed for ImmersionRC V2)",
-                    kind.name()
-                );
-            }
-        }
-    }
-
-    pub fn read_frequency_raw(&mut self, timeout: Duration) -> Result<u32> {
-        match (&mut self.link, self.kind) {
-            (MeterLink::ImmersionRc(protocol), PowerMeterKind::ImmersionRcV2) => {
-                let line = protocol.send_and_read_line(b"F\r\n", timeout)?;
-                line.parse::<u32>()
-                    .map_err(|e| anyhow::anyhow!("meter replied '{line}' (not a number): {e}"))
-            }
-            (_, kind) => {
-                log::warn!(target: "meter", "read_frequency_raw not implemented for {} -- only confirmed for ImmersionRC V2", kind.name());
-                bail!(
-                    "read_frequency_raw not implemented for {} (only confirmed for ImmersionRC V2)",
-                    kind.name()
-                );
-            }
-        }
-    }
-
-    pub fn read_mw(&mut self, timeout: Duration) -> Result<f32> {
-        Ok(10f32.powf(self.read_dbm(timeout)? / 10.0))
-    }
 }
 
 /// ImmersionRC meters answer each `\r\n`-terminated command with a single line.

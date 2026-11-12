@@ -61,7 +61,6 @@ impl SweepOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LevelStatus {
-    NotCalibrated,
     Pending,
     InProgress(String),
     Done,
@@ -661,20 +660,6 @@ impl SweepEngine {
                 Some((self.levels[self.level_idx], self.freq_idx))
             }
         }
-    }
-
-    pub fn exit_manual(&mut self) {
-        debug!(target: "vtx", "[sweep] manual mode exited at level={:?} freq_idx={}",
-            self.levels.get(self.level_idx), self.freq_idx);
-        let safe_state_payload = self.safe_state_payload_at_current_point();
-        self.state = EngineState::Idle;
-        self.pending_frequency_push = None;
-        self.manual_send_pending = false;
-        self.session_active = false;
-        self.boost_mode = BoostMode::Auto;
-        self.pending_sends
-            .push_back(PendingSend::SafeState(safe_state_payload));
-        self.pending_sends.push_back(PendingSend::CalibrationState);
     }
 
     pub fn resume_automatic_from_current(&mut self) {

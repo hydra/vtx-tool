@@ -3,8 +3,10 @@ use log::trace;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
+#[allow(dead_code)]
 pub mod function {
     pub const VTX_CONFIG: u16 = 88;
+    // Unused function codes are kept so this module remains the complete MSP reference.
     pub const VTXTABLE_POWERLEVEL: u16 = 138;
     pub const SET_VTXTABLE_POWERLEVEL: u16 = 228;
     pub const VTXTABLE_BAND: u16 = 137;
@@ -109,6 +111,7 @@ pub mod displayport_cmd {
 }
 
 pub const DISPLAYPORT_COLUMNS: u8 = 30;
+#[allow(dead_code)]
 pub const DISPLAYPORT_ROWS: u8 = 16;
 
 pub fn encode_displayport_keepalive() -> Vec<u8> {
@@ -220,6 +223,9 @@ pub fn encode_set_power_table_layout(power_level_count: u8, frequencies_mhz: &[u
     p
 }
 
+// Every field of the MSP_VTX_CONFIG reply is decoded to document the wire layout,
+// even those the application does not read yet.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct VtxConfig {
     pub vtx_type: u8,
@@ -281,6 +287,8 @@ impl Default for VtxBand {
     }
 }
 
+// VTX table codecs are kept as the MSP reference until VTX table read/write is implemented.
+#[allow(dead_code)]
 pub fn decode_vtx_band(payload: &[u8]) -> Result<VtxBand> {
     if payload.len() < 29 {
         bail!(
@@ -306,6 +314,7 @@ pub fn decode_vtx_band(payload: &[u8]) -> Result<VtxBand> {
     })
 }
 
+#[allow(dead_code)]
 pub fn encode_vtx_band(band: &VtxBand) -> Vec<u8> {
     let mut p = vec![0u8; 29];
     p[0] = band.index;
@@ -331,6 +340,7 @@ pub struct VtxPowerLevel {
     pub label: String,
 }
 
+#[allow(dead_code)]
 pub fn decode_vtx_power_level(payload: &[u8]) -> Result<VtxPowerLevel> {
     if payload.len() < 4 {
         bail!(
@@ -347,6 +357,7 @@ pub fn decode_vtx_power_level(payload: &[u8]) -> Result<VtxPowerLevel> {
     })
 }
 
+#[allow(dead_code)]
 pub fn encode_vtx_power_level(pl: &VtxPowerLevel) -> Vec<u8> {
     let label_bytes = pl.label.as_bytes();
     let label_len = label_bytes.len().min(255) as u8;

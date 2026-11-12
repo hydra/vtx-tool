@@ -153,7 +153,9 @@ impl App {
 
     fn open_page(&mut self, page: Page) {
         if let Some(path) = self.dock_state.find_tab(&page) {
-            self.dock_state.set_active_tab(path);
+            if self.dock_state.set_active_tab(path).is_err() {
+                self.dock_state.push_to_focused_leaf(page);
+            }
         } else {
             self.dock_state.push_to_focused_leaf(page);
         }

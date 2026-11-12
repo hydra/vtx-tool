@@ -446,7 +446,7 @@ impl egui_table::TableDelegate for PaTableDelegate<'_> {
 
 fn status_text(status: Option<&LevelStatus>) -> String {
     match status {
-        None | Some(LevelStatus::NotCalibrated) => "Not calibrated".to_string(),
+        None => "Not calibrated".to_string(),
         Some(LevelStatus::Pending) => "Pending".to_string(),
         Some(LevelStatus::InProgress(s)) => s.clone(),
         Some(LevelStatus::Done) => "Done".to_string(),
@@ -849,7 +849,7 @@ pub fn show(
         let mut det_status = Vec::with_capacity(page.entries_edit.len());
         let mut level_status = Vec::with_capacity(page.entries_edit.len());
         let mut limits = Vec::with_capacity(page.entries_edit.len());
-        let mut current = None;
+        let current;
         {
             let g = sweep.lock().unwrap();
             current = g.as_ref().and_then(|e| e.current_step());
