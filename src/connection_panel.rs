@@ -1,3 +1,22 @@
+//! Connection panel for the VTX and the power meter.
+//!
+//! Requirements:
+//! - Each device has a port, plus a meter type for the power meter, and a single
+//!   Connect/Disconnect button, with the device's status (and its last error) shown above it.
+//! - Port and meter type can only be changed while that device is disconnected.
+//! - Disconnect is available in every connected state, including Connecting, Not Responding
+//!   and Lost Communication, so a silent device can always be released.
+//! - "Connect all" connects each disconnected device that has a port set; "Disconnect all"
+//!   disconnects whatever is connected. Neither device is required by the other.
+//! - The VTX is usable on its own; calibration needs both devices (see `OverallState`).
+//! - During a calibration run every disconnect button is disabled, and the overall status
+//!   shows "Calibrating" instead of "Ready".
+//!
+//! Presentation: every row lives in one two-column grid so the columns line up. The left
+//! column holds labels and port inputs, the right column holds statuses and buttons. Groups
+//! of rows are separated by blank grid rows rather than spacers, which would sit outside the
+//! grid and break the alignment.
+
 use crate::app::grid_label;
 use crate::conn_status::{self, OverallState, PortState};
 use crate::power_meter::PowerMeterKind;
