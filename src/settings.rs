@@ -64,4 +64,13 @@ impl AppSettings {
         std::fs::write(settings_path(), json)?;
         Ok(())
     }
+
+    /// Reloads before changing so a setting saved elsewhere since startup isn't overwritten.
+    pub fn update(change: impl FnOnce(&mut AppSettings)) {
+        let mut settings = Self::load();
+        change(&mut settings);
+        if let Err(e) = settings.save() {
+            log::error!("failed to save settings: {e}");
+        }
+    }
 }

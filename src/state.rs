@@ -25,6 +25,7 @@ pub struct VtxStatus {
 
 pub struct MeterState {
     pub port_state: PortState,
+    pub last_error: Option<String>,
     pub kind: PowerMeterKind,
     pub external_attenuation_db: f32,
     pub update_hz: f64,
@@ -38,6 +39,7 @@ impl Default for MeterState {
     fn default() -> Self {
         Self {
             port_state: PortState::Disconnected,
+            last_error: None,
             kind: PowerMeterKind::default(),
             external_attenuation_db: DEFAULT_EXTERNAL_ATTENUATION_DB,
             update_hz: DEFAULT_UPDATE_HZ,
@@ -51,7 +53,7 @@ impl Default for MeterState {
 
 pub struct VtxState {
     pub port_state: PortState,
-    pub ready: bool,
+    pub last_error: Option<String>,
     pub last_seen_at: Option<String>,
     pub status: Option<VtxStatus>,
     pub config: Option<msp::VtxConfig>,
@@ -65,7 +67,7 @@ impl Default for VtxState {
     fn default() -> Self {
         Self {
             port_state: PortState::Disconnected,
-            ready: false,
+            last_error: None,
             last_seen_at: None,
             status: None,
             config: None,

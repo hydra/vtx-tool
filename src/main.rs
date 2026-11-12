@@ -1,6 +1,7 @@
 mod app;
 mod calibration_engine;
 mod conn_status;
+mod connection_panel;
 mod logging;
 mod msp;
 mod pages;

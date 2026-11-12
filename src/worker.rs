@@ -11,11 +11,48 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod connection;
+
+use connection::DeviceConnection;
+
 pub const HISTORY_WINDOW_SECS: f64 = 60.0;
 
 pub const VTX_STATUS_QUERY_INTERVAL: Duration = Duration::from_millis(250);
 
 pub type SharedSweep = Arc<Mutex<Option<SweepEngine>>>;
+
+pub fn calibration_running(sweep: &SharedSweep) -> bool {
+    sweep
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|engine| engine.is_active())
+}
+
+/// When the next power meter command may be sent, and what it should be.
+struct MeterSchedule {
+    last_read: Instant,
+    last_command: Instant,
+    pending_frequency_mhz: Option<u32>,
+}
+
+impl MeterSchedule {
+    fn new() -> Self {
+        Self {
+            last_read: Instant::now(),
+            last_command: Instant::now(),
+            pending_frequency_mhz: None,
+        }
+    }
+
+    /// A newly opened link is read straight away and tuned to the VTX's frequency.
+    fn restart(&mut self, vtx_frequency_mhz: u32) {
+        let long_ago = Instant::now() - Duration::from_secs(1);
+        self.last_read = long_ago;
+        self.last_command = long_ago;
+        self.pending_frequency_mhz = Some(vtx_frequency_mhz);
+    }
+}
 
 /// The mW/Boost/RTC6705 fields plus a sparse set of calibration cells to
 /// reapply to one level once a layout set has landed and reset the VTX's
@@ -31,9 +68,6 @@ pub struct LevelOverride {
     pub rtc6705_level: u8,
     pub cells: Vec<Option<(u16, u16)>>,
 }
-
-const READY_WINDOW: Duration = Duration::from_millis(500);
-const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
 pub enum Command {
     ConnectVtx {
@@ -92,18 +126,9 @@ pub fn spawn(
 ) {
     std::thread::spawn(move || {
         let start = Instant::now();
-        let mut vtx: Option<MspLink> = None;
-        let mut meter: Option<PowerMeter> = None;
-        let mut last_meter_read = Instant::now();
-        let mut vtx_last_seen: Option<Instant> = None;
-        let mut meter_last_seen: Option<Instant> = None;
-        // Timestamp of the last serial command sent to the meter (any kind).
-        let mut last_meter_command = Instant::now();
-        let mut vtx_port_path: Option<String> = None;
-        let mut meter_port_path: Option<String> = None;
-        let mut pending_meter_frequency_mhz: Option<u32> = None;
-        let mut vtx_last_reconnect_attempt = Instant::now();
-        let mut meter_last_reconnect_attempt = Instant::now();
+        let mut vtx: DeviceConnection<MspLink> = DeviceConnection::new();
+        let mut meter: DeviceConnection<PowerMeter> = DeviceConnection::new();
+        let mut meter_schedule = MeterSchedule::new();
         let mut last_status_query = Instant::now();
         let mut last_layout_poll = Instant::now();
         const LAYOUT_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -118,70 +143,43 @@ pub fn spawn(
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     Command::ConnectVtx { port } => {
-                        if vtx.is_some() {
+                        if vtx.is_wanted() {
                             debug!(target: "vtx", "ConnectVtx requested but already connected -- ignoring");
                         } else {
-                            shared.vtx.lock().unwrap().port_state = PortState::Connecting;
-                            ctx.request_repaint();
-                            match MspLink::open(&port, 115200) {
-                                Ok(l) => {
+                            match open_vtx_link(
+                                &port,
+                                &shared,
+                                &vtx_table,
+                                &vtx_selection,
+                                &mut displayport_queue,
+                                &mut last_displayport_keepalive,
+                            ) {
+                                Ok(link) => {
                                     debug!(target: "vtx", "opened {port}");
-                                    vtx = Some(l);
-                                    vtx_last_seen = None;
-                                    vtx_port_path = Some(port.clone());
-                                    shared.vtx.lock().unwrap().port_state = PortState::Ready;
-
-                                    if let Some(link) = vtx.as_mut() {
-                                        let payload = calibration_engine::safe_state_payload(
-                                            &vtx_table.lock().unwrap(),
-                                            &vtx_selection.lock().unwrap(),
-                                        );
-                                        match link.send_v1(function::VTX_CONFIG as u8, &payload) {
-                                            Ok(()) => {
-                                                debug!(target: "vtx", "pushed pitmode-safe VTX_CONFIG on connect")
-                                            }
-                                            Err(e) => {
-                                                error!(target: "vtx", "failed to push safe-state VTX_CONFIG on connect: {e}")
-                                            }
-                                        }
-                                        if shared.osd.lock().unwrap().debug_overlay_enabled {
-                                            if let Err(e) = link.send_v1(
-                                                function::DISPLAYPORT as u8,
-                                                &msp::encode_displayport_keepalive(),
-                                            ) {
-                                                error!(target: "vtx", "failed to send DisplayPort keepalive on connect: {e}");
-                                            }
-                                            if let Err(e) = link.send_v1(
-                                                function::DISPLAYPORT as u8,
-                                                &msp::encode_displayport_clear(),
-                                            ) {
-                                                error!(target: "vtx", "failed to clear DisplayPort screen on connect: {e}");
-                                            }
-                                            last_displayport_keepalive = Instant::now();
-                                            {
-                                                let mut osd = shared.osd.lock().unwrap();
-                                                osd.keepalive_at = Some(format_time_hms());
-                                                osd.canvas = None;
-                                            }
-                                            displayport_queue.clear();
-                                        }
-                                    }
+                                    vtx.attach(port, link);
+                                    let mut vtx_state = shared.vtx.lock().unwrap();
+                                    vtx_state.port_state = PortState::Connecting;
+                                    vtx_state.last_error = None;
                                 }
                                 Err(e) => {
                                     error!(target: "vtx", "open failed: {e}");
-                                    shared.vtx.lock().unwrap().port_state = PortState::Disconnected;
+                                    let mut vtx_state = shared.vtx.lock().unwrap();
+                                    vtx_state.port_state = PortState::Disconnected;
+                                    vtx_state.last_error = Some(format!("Open {port} failed: {e}"));
                                 }
                             }
                         }
                     }
 
                     Command::DisconnectVtx => {
-                        if vtx.is_none() {
+                        if !vtx.is_wanted() {
                             debug!(target: "vtx", "DisconnectVtx requested but not connected -- ignoring");
+                        } else if calibration_running(&sweep) {
+                            error!(target: "vtx", "DisconnectVtx requested during a calibration run -- ignoring");
                         } else {
                             shared.vtx.lock().unwrap().port_state = PortState::Disconnecting;
                             ctx.request_repaint();
-                            if let Some(link) = vtx.as_mut() {
+                            if let Some(mut link) = vtx.release() {
                                 if shared.osd.lock().unwrap().debug_overlay_enabled {
                                     if let Err(e) = link.send_v1(
                                         function::DISPLAYPORT as u8,
@@ -192,14 +190,11 @@ pub fn spawn(
                                 }
                             }
                             displayport_queue.clear();
-                            vtx = None;
-                            vtx_last_seen = None;
-                            vtx_port_path = None;
                             debug!(target: "vtx", "disconnected");
                             {
                                 let mut vtx_state = shared.vtx.lock().unwrap();
                                 vtx_state.port_state = PortState::Disconnected;
-                                vtx_state.ready = false;
+                                vtx_state.last_error = None;
                                 vtx_state.status = None;
                                 vtx_state.last_seen_at = None;
                             }
@@ -213,12 +208,11 @@ pub fn spawn(
                     }
 
                     Command::ConnectMeter { port, meter_kind } => {
-                        if meter.is_some() {
+                        if meter.is_wanted() {
                             debug!(target: "meter", "ConnectMeter requested but already connected -- ignoring");
                         } else {
                             {
                                 let mut meter_state = shared.meter.lock().unwrap();
-                                meter_state.port_state = PortState::Connecting;
                                 meter_state.kind = meter_kind;
                                 meter_state.update_hz = meter_state
                                     .update_hz
@@ -226,48 +220,45 @@ pub fn spawn(
                                     .max(0.01);
                                 meter_state.power_history.clear();
                             }
-                            ctx.request_repaint();
-                            let external_attenuation_db =
-                                shared.meter.lock().unwrap().external_attenuation_db;
-                            match PowerMeter::open(meter_kind, &port, external_attenuation_db) {
-                                Ok(m) => {
+                            match open_meter(&port, &shared) {
+                                Ok(link) => {
                                     debug!(target: "meter", "opened {port} ({})", meter_kind.name());
-                                    meter = Some(m);
-                                    meter_last_seen = None;
-                                    meter_port_path = Some(port.clone());
-                                    shared.meter.lock().unwrap().port_state = PortState::Ready;
-                                    pending_meter_frequency_mhz = Some(selected_vtx_frequency_mhz(
+                                    meter.attach(port, link);
+                                    meter_schedule.restart(selected_vtx_frequency_mhz(
                                         &vtx_table,
                                         &vtx_selection,
                                     ));
-                                    last_meter_read = Instant::now() - Duration::from_secs(1);
-                                    last_meter_command = Instant::now() - Duration::from_secs(1);
+                                    let mut meter_state = shared.meter.lock().unwrap();
+                                    meter_state.port_state = PortState::Connecting;
+                                    meter_state.last_error = None;
                                 }
                                 Err(e) => {
                                     error!(target: "meter", "open failed: {e}");
-                                    shared.meter.lock().unwrap().port_state =
-                                        PortState::Disconnected;
+                                    let mut meter_state = shared.meter.lock().unwrap();
+                                    meter_state.port_state = PortState::Disconnected;
+                                    meter_state.last_error =
+                                        Some(format!("Open {port} failed: {e}"));
                                 }
                             }
                         }
                     }
 
                     Command::DisconnectMeter => {
-                        if meter.is_none() {
+                        if !meter.is_wanted() {
                             debug!(target: "meter", "DisconnectMeter requested but not connected -- ignoring");
+                        } else if calibration_running(&sweep) {
+                            error!(target: "meter", "DisconnectMeter requested during a calibration run -- ignoring");
                         } else {
-                            shared.meter.lock().unwrap().port_state = PortState::Disconnecting;
-                            ctx.request_repaint();
-                            meter = None;
-                            meter_last_seen = None;
-                            meter_port_path = None;
+                            meter.release();
                             debug!(target: "meter", "disconnected");
-                            shared.meter.lock().unwrap().port_state = PortState::Disconnected;
+                            let mut meter_state = shared.meter.lock().unwrap();
+                            meter_state.port_state = PortState::Disconnected;
+                            meter_state.last_error = None;
                         }
                     }
 
                     Command::RefreshCalTable => {
-                        if let Some(link) = vtx.as_mut() {
+                        if let Some(link) = vtx.link.as_mut() {
                             // Clear before reading, not after: any stale
                             // layout/table state must never linger visible
                             // (or get merged with) whatever the VTX reports
@@ -301,7 +292,7 @@ pub fn spawn(
                     }
 
                     Command::RefreshVtxConfig => {
-                        if let Some(link) = vtx.as_mut() {
+                        if let Some(link) = vtx.link.as_mut() {
                             match read_vtx_config(link) {
                                 Ok(cfg) => {
                                     debug!(target: "vtx", "VTX reports: band={} ch={} freq={} power={} pit={}",
@@ -316,9 +307,9 @@ pub fn spawn(
                     }
 
                     Command::PushVtxConfig => {
-                        pending_meter_frequency_mhz =
+                        meter_schedule.pending_frequency_mhz =
                             Some(selected_vtx_frequency_mhz(&vtx_table, &vtx_selection));
-                        if let Some(link) = vtx.as_mut() {
+                        if let Some(link) = vtx.link.as_mut() {
                             let table = vtx_table.lock().unwrap();
                             let payload = vtx_selection
                                 .lock()
@@ -572,7 +563,7 @@ pub fn spawn(
                     }
 
                     Command::SendCalTableToVtx => {
-                        if let Some(link) = vtx.as_mut() {
+                        if let Some(link) = vtx.link.as_mut() {
                             let pa_table = shared.vtx.lock().unwrap().pa_table.clone();
                             match send_and_verify_pa_entries(link, &pa_table) {
                                 Ok((confirmed_table, failed)) => {
@@ -593,7 +584,7 @@ pub fn spawn(
                     }
 
                     Command::EraseCalibration => {
-                        if let Some(link) = vtx.as_mut() {
+                        if let Some(link) = vtx.link.as_mut() {
                             match link.send_v2(function::SET_PACALTABLE, Some(&[0xFFu8])) {
                                 Ok(_) => {
                                     debug!(target: "vtx", "sent calibration reset-to-defaults");
@@ -629,7 +620,7 @@ pub fn spawn(
                         frequencies_mhz,
                         level_overrides,
                     } => {
-                        if let Some(link) = vtx.as_mut() {
+                        if let Some(link) = vtx.link.as_mut() {
                             let payload = msp::encode_set_power_table_layout(
                                 power_level_count,
                                 &frequencies_mhz,
@@ -729,7 +720,7 @@ pub fn spawn(
                     }
 
                     Command::SetLevelFields(entry) => {
-                        if let Some(link) = vtx.as_mut() {
+                        if let Some(link) = vtx.link.as_mut() {
                             let idx = entry.idx;
                             let payload = msp::encode_pa_calibration(&entry);
                             match link.send_v2(function::SET_PACALTABLE, Some(&payload)) {
@@ -758,7 +749,7 @@ pub fn spawn(
                 last_history_trim = Instant::now();
                 let now = start.elapsed().as_secs_f64();
                 let (vtx_port, meter_port) = shared.port_states();
-                let both_disconnected = vtx_port.is_idle() && meter_port.is_idle();
+                let both_disconnected = vtx_port.is_disconnected() && meter_port.is_disconnected();
                 if !both_disconnected {
                     trim_stale_history(&mut shared.meter.lock().unwrap().power_history, now);
                     let mut vtx_state = shared.vtx.lock().unwrap();
@@ -768,7 +759,7 @@ pub fn spawn(
                 ctx.request_repaint();
             }
 
-            if let Some(link) = vtx.as_mut() {
+            if let Some(link) = vtx.link.as_mut() {
                 if last_status_query.elapsed() >= VTX_STATUS_QUERY_INTERVAL && link.can_send_now() {
                     last_status_query = Instant::now();
                     if let Err(e) = link.send_v2(function::PACALIBRATION, None) {
@@ -830,11 +821,12 @@ pub fn spawn(
             }
 
             let mut pa_calibration_reading: Option<msp::PaCalibrationReading> = None;
-            let mut vtx_link_lost = false;
-            if let Some(link) = vtx.as_mut() {
+            let mut vtx_link_error: Option<String> = None;
+            let mut vtx_replied = false;
+            if let Some(link) = vtx.link.as_mut() {
                 match link.read_frame(Duration::from_millis(20)) {
                     Ok(Some(frame)) => {
-                        vtx_last_seen = Some(Instant::now());
+                        vtx_replied = true;
                         shared.vtx.lock().unwrap().last_seen_at = Some(format_time_hms());
                         if frame.function == function::VTX_CONFIG && frame.payload.is_empty() {
                             let table = vtx_table.lock().unwrap();
@@ -857,7 +849,7 @@ pub fn spawn(
                                     }
                                     Err(e) => {
                                         error!(target: "vtx", "failed to answer VTX_CONFIG query: {e}");
-                                        vtx_link_lost = true;
+                                        vtx_link_error = Some(format!("Link error: {e}"));
                                     }
                                 }
                             }
@@ -870,7 +862,7 @@ pub fn spawn(
                                     let previous_frequency_mhz =
                                         selected_vtx_frequency_mhz(&vtx_table, &vtx_selection);
                                     if u32::from(cfg.frequency_mhz) != previous_frequency_mhz {
-                                        pending_meter_frequency_mhz =
+                                        meter_schedule.pending_frequency_mhz =
                                             Some(u32::from(cfg.frequency_mhz));
                                     }
                                     let mut sel = vtx_selection.lock().unwrap();
@@ -963,102 +955,49 @@ pub fn spawn(
                     Ok(None) => {}
                     Err(e) => {
                         error!(target: "vtx", "VTX link error, disconnecting: {e}");
-                        vtx_link_lost = true;
+                        vtx_link_error = Some(format!("Link error: {e}"));
                     }
                 }
             }
-            if vtx_link_lost {
-                vtx = None;
-                vtx_last_seen = None;
-                {
-                    let mut vtx_state = shared.vtx.lock().unwrap();
-                    vtx_state.port_state = PortState::LostCommunication;
-                    vtx_state.ready = false;
-                }
+            if vtx_replied {
+                vtx.mark_seen();
+            }
+            if let Some(reason) = vtx_link_error {
+                vtx.drop_link();
+                shared.vtx.lock().unwrap().last_error = Some(reason);
                 if let Some(engine) = sweep.lock().unwrap().as_mut() {
                     engine.force_connection_lost(calibration_engine::ConnectionLossReason::Vtx);
                 }
             }
-            let vtx_ready = vtx_last_seen
-                .map(|t| t.elapsed() < READY_WINDOW)
-                .unwrap_or(false);
-            if vtx.is_some() {
-                let mut vtx_state = shared.vtx.lock().unwrap();
-                // Also covers a VTX that is power cycled while its serial port stays open.
-                let communication_established = vtx_ready && !vtx_state.ready;
-                vtx_state.ready = vtx_ready;
-                if vtx_ready {
-                    if vtx_state.port_state != PortState::Ready {
-                        vtx_state.port_state = PortState::Ready;
-                    }
-                } else if vtx_state.port_state == PortState::Ready {
-                    vtx_state.port_state = PortState::LostCommunication;
-                }
-                drop(vtx_state);
-                if communication_established {
-                    pending_meter_frequency_mhz =
-                        Some(selected_vtx_frequency_mhz(&vtx_table, &vtx_selection));
-                }
+            let vtx_ready = vtx.is_responding();
+            // Also covers a VTX that is power cycled while its serial port stays open.
+            if publish_vtx_port_state(&shared, &vtx) {
+                meter_schedule.pending_frequency_mhz =
+                    Some(selected_vtx_frequency_mhz(&vtx_table, &vtx_selection));
             }
 
-            if vtx.is_none() {
-                if let Some(path) = vtx_port_path.clone() {
-                    let is_lost =
-                        shared.vtx.lock().unwrap().port_state == PortState::LostCommunication;
-                    if is_lost && vtx_last_reconnect_attempt.elapsed() >= RECONNECT_INTERVAL {
-                        vtx_last_reconnect_attempt = Instant::now();
-                        match MspLink::open(&path, 115200) {
-                            Ok(l) => {
-                                debug!(target: "vtx", "reopened {path} after lost communication");
-                                vtx = Some(l);
-                                vtx_last_seen = None;
-                                shared.vtx.lock().unwrap().port_state = PortState::Ready;
-                                if let Some(link) = vtx.as_mut() {
-                                    let payload = calibration_engine::safe_state_payload(
-                                        &vtx_table.lock().unwrap(),
-                                        &vtx_selection.lock().unwrap(),
-                                    );
-                                    if let Err(e) =
-                                        link.send_v1(function::VTX_CONFIG as u8, &payload)
-                                    {
-                                        error!(target: "vtx", "failed to push safe-state VTX_CONFIG after reconnect: {e}");
-                                    }
-                                    if shared.osd.lock().unwrap().debug_overlay_enabled {
-                                        if let Err(e) = link.send_v1(
-                                            function::DISPLAYPORT as u8,
-                                            &msp::encode_displayport_keepalive(),
-                                        ) {
-                                            error!(target: "vtx", "failed to send DisplayPort keepalive after reconnect: {e}");
-                                        }
-                                        if let Err(e) = link.send_v1(
-                                            function::DISPLAYPORT as u8,
-                                            &msp::encode_displayport_clear(),
-                                        ) {
-                                            error!(target: "vtx", "failed to clear DisplayPort screen after reconnect: {e}");
-                                        }
-                                        last_displayport_keepalive = Instant::now();
-                                        {
-                                            let mut osd = shared.osd.lock().unwrap();
-                                            osd.keepalive_at = Some(format_time_hms());
-                                            osd.canvas = None;
-                                        }
-                                        displayport_queue.clear();
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                debug!(target: "vtx", "reconnect attempt for {path} failed: {e}")
-                            }
-                        }
+            if let Some(port) = vtx.port_due_for_reopen() {
+                match open_vtx_link(
+                    &port,
+                    &shared,
+                    &vtx_table,
+                    &vtx_selection,
+                    &mut displayport_queue,
+                    &mut last_displayport_keepalive,
+                ) {
+                    Ok(link) => {
+                        debug!(target: "vtx", "reopened {port} after lost communication");
+                        vtx.reattach(link);
+                    }
+                    Err(e) => {
+                        debug!(target: "vtx", "reconnect attempt for {port} failed: {e}")
                     }
                 }
             }
 
-            let meter_ready = meter_last_seen
-                .map(|t| t.elapsed() < READY_WINDOW)
-                .unwrap_or(false);
+            let meter_ready = meter.is_responding();
             let meter_command_gap = shared.meter.lock().unwrap().kind.min_command_gap();
-            if let Some(link) = vtx.as_mut() {
+            if let Some(link) = vtx.link.as_mut() {
                 let (history_snapshot, reading_seq) = {
                     let meter_state = shared.meter.lock().unwrap();
                     (meter_state.power_history.clone(), meter_state.reading_seq)
@@ -1079,8 +1018,8 @@ pub fn spawn(
                     }
                     match (
                         engine.pending_meter_frequency,
-                        meter.as_mut(),
-                        last_meter_command.elapsed() >= meter_command_gap,
+                        meter.link.as_mut(),
+                        meter_schedule.last_command.elapsed() >= meter_command_gap,
                     ) {
                         (Some(freq), None, _) => {
                             engine.pending_meter_frequency = None;
@@ -1094,7 +1033,7 @@ pub fn spawn(
                                 }
                                 Err(e) => error!(target: "meter", "set_frequency failed: {e}"),
                             }
-                            last_meter_command = Instant::now();
+                            meter_schedule.last_command = Instant::now();
                         }
                         // Meter present but inside the inter-command gap: retry next iteration.
                         _ => {}
@@ -1137,37 +1076,33 @@ pub fn spawn(
             // aliveness signal; `check_alive` only fills in when a read isn't due and
             // the last confirmed contact has gone stale.
             let mut meter_link_lost = false;
-            if let Some(m) = meter.as_mut() {
+            let mut meter_replied = false;
+            let meter_contact_stale = !meter.is_responding();
+            if let Some(m) = meter.link.as_mut() {
                 let read_interval = {
                     let hz = shared.meter.lock().unwrap().update_hz.max(0.01);
                     Duration::from_secs_f64(1.0 / hz).max(meter_command_gap)
                 };
-                let read_due = last_meter_read.elapsed() >= read_interval;
-                let contact_stale = meter_last_seen
-                    .map(|t| t.elapsed() >= READY_WINDOW)
-                    .unwrap_or(true);
+                let read_due = meter_schedule.last_read.elapsed() >= read_interval;
                 let wanted_external_attenuation_db =
                     shared.meter.lock().unwrap().external_attenuation_db;
                 let external_attenuation_changed =
                     m.external_attenuation_db() != wanted_external_attenuation_db;
-                let command_allowed = last_meter_command.elapsed() >= meter_command_gap;
-                let frequency_to_apply = pending_meter_frequency_mhz.filter(|_| command_allowed);
+                let command_allowed = meter_schedule.last_command.elapsed() >= meter_command_gap;
+                let frequency_to_apply = meter_schedule
+                    .pending_frequency_mhz
+                    .filter(|_| command_allowed);
                 if let Some(frequency_mhz) = frequency_to_apply {
-                    pending_meter_frequency_mhz = None;
+                    meter_schedule.pending_frequency_mhz = None;
                     // A sweep, including one paused by a VTX reconnect, tunes the meter
                     // to its own calibration frequencies.
-                    let sweep_active = sweep
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_some_and(|engine| engine.is_active());
-                    if m.kind().can_set_frequency() && !sweep_active {
+                    if m.kind().can_set_frequency() && !calibration_running(&sweep) {
                         meter_link_lost = tune_meter_to_vtx_frequency(m, frequency_mhz);
-                        last_meter_command = Instant::now();
+                        meter_schedule.last_command = Instant::now();
                     }
                 } else if command_allowed && external_attenuation_changed {
                     let result = m.set_external_attenuation_db(wanted_external_attenuation_db);
-                    last_meter_command = Instant::now();
+                    meter_schedule.last_command = Instant::now();
                     match result {
                         Ok(()) => {
                             debug!(target: "meter", "External attenuation applied. external_attenuation_db: {wanted_external_attenuation_db:.1}")
@@ -1180,14 +1115,14 @@ pub fn spawn(
                             error!(target: "meter", "Failed to apply external attenuation. external_attenuation_db: {wanted_external_attenuation_db:.1}, error: '{e}'")
                         }
                     }
-                } else if command_allowed && (read_due || contact_stale) {
+                } else if command_allowed && (read_due || meter_contact_stale) {
                     if read_due {
-                        last_meter_read = Instant::now();
+                        meter_schedule.last_read = Instant::now();
                         let result = m.read_dbm(Duration::from_millis(300));
-                        last_meter_command = Instant::now();
+                        meter_schedule.last_command = Instant::now();
                         match result {
                             Ok(dbm) => {
-                                meter_last_seen = Some(Instant::now());
+                                meter_replied = true;
                                 let mw = 10f32.powf(dbm / 10.0);
                                 debug!(target: "meter", "Power read. dbm: {dbm:.2}, mw: {mw:.6}, external_attenuation_db: {:.1}", m.external_attenuation_db());
                                 let elapsed = start.elapsed().as_secs_f64();
@@ -1205,9 +1140,9 @@ pub fn spawn(
                         ctx.request_repaint();
                     } else {
                         let result = m.check_alive(Duration::from_millis(300));
-                        last_meter_command = Instant::now();
+                        meter_schedule.last_command = Instant::now();
                         match result {
-                            Ok(()) => meter_last_seen = Some(Instant::now()),
+                            Ok(()) => meter_replied = true,
                             Err(e) if is_hard_meter_error(&e) => {
                                 error!(target: "meter", "power meter link error, disconnecting: {e}");
                                 meter_link_lost = true;
@@ -1217,54 +1152,29 @@ pub fn spawn(
                     }
                 }
             }
+            if meter_replied {
+                meter.mark_seen();
+            }
             if meter_link_lost {
-                meter = None;
-                meter_last_seen = None;
-                shared.meter.lock().unwrap().port_state = PortState::LostCommunication;
+                meter.drop_link();
+                shared.meter.lock().unwrap().last_error =
+                    Some("Link error -- reopening the port".to_string());
                 if let Some(engine) = sweep.lock().unwrap().as_mut() {
                     engine.force_connection_lost(calibration_engine::ConnectionLossReason::Meter);
                 }
-            } else if meter.is_some() {
-                let is_ready = meter_last_seen
-                    .map(|t| t.elapsed() < READY_WINDOW)
-                    .unwrap_or(false);
-                let mut meter_state = shared.meter.lock().unwrap();
-                if is_ready {
-                    if meter_state.port_state != PortState::Ready {
-                        meter_state.port_state = PortState::Ready;
-                    }
-                } else if meter_state.port_state == PortState::Ready {
-                    meter_state.port_state = PortState::LostCommunication;
-                }
             }
+            publish_meter_port_state(&shared, &meter);
 
-            if meter.is_none() {
-                if let Some(path) = meter_port_path.clone() {
-                    let (is_lost, kind, external_attenuation_db) = {
-                        let meter_state = shared.meter.lock().unwrap();
-                        (
-                            meter_state.port_state == PortState::LostCommunication,
-                            meter_state.kind,
-                            meter_state.external_attenuation_db,
-                        )
-                    };
-                    if is_lost && meter_last_reconnect_attempt.elapsed() >= RECONNECT_INTERVAL {
-                        meter_last_reconnect_attempt = Instant::now();
-                        match PowerMeter::open(kind, &path, external_attenuation_db) {
-                            Ok(m) => {
-                                debug!(target: "meter", "reopened {path} after lost communication");
-                                meter = Some(m);
-                                meter_last_seen = None;
-                                shared.meter.lock().unwrap().port_state = PortState::Ready;
-                                pending_meter_frequency_mhz =
-                                    Some(selected_vtx_frequency_mhz(&vtx_table, &vtx_selection));
-                                last_meter_read = Instant::now() - Duration::from_secs(1);
-                                last_meter_command = Instant::now() - Duration::from_secs(1);
-                            }
-                            Err(e) => {
-                                debug!(target: "meter", "reconnect attempt for {path} failed: {e}")
-                            }
-                        }
+            if let Some(port) = meter.port_due_for_reopen() {
+                match open_meter(&port, &shared) {
+                    Ok(link) => {
+                        debug!(target: "meter", "reopened {port} after lost communication");
+                        meter.reattach(link);
+                        meter_schedule
+                            .restart(selected_vtx_frequency_mhz(&vtx_table, &vtx_selection));
+                    }
+                    Err(e) => {
+                        debug!(target: "meter", "reconnect attempt for {port} failed: {e}")
                     }
                 }
             }
@@ -1283,6 +1193,82 @@ fn selected_vtx_frequency_mhz(
     let table = vtx_table.lock().unwrap();
     let frequency_mhz = vtx_selection.lock().unwrap().frequency_mhz(&table);
     u32::from(frequency_mhz)
+}
+
+/// Opens the VTX's port and puts the VTX into a known-safe state, the same way whether the user
+/// asked for the connection or the worker is reopening a dropped one.
+fn open_vtx_link(
+    port: &str,
+    shared: &SharedHandles,
+    vtx_table: &Mutex<VtxTableConfig>,
+    vtx_selection: &Mutex<VtxSelectionState>,
+    displayport_queue: &mut VecDeque<Vec<u8>>,
+    last_displayport_keepalive: &mut Instant,
+) -> Result<MspLink> {
+    let mut link = MspLink::open(port, 115200)?;
+    let payload = calibration_engine::safe_state_payload(
+        &vtx_table.lock().unwrap(),
+        &vtx_selection.lock().unwrap(),
+    );
+    match link.send_v1(function::VTX_CONFIG as u8, &payload) {
+        Ok(()) => debug!(target: "vtx", "pushed pitmode-safe VTX_CONFIG on link open"),
+        Err(e) => {
+            error!(target: "vtx", "failed to push safe-state VTX_CONFIG on link open: {e}")
+        }
+    }
+    if shared.osd.lock().unwrap().debug_overlay_enabled {
+        if let Err(e) = link.send_v1(
+            function::DISPLAYPORT as u8,
+            &msp::encode_displayport_keepalive(),
+        ) {
+            error!(target: "vtx", "failed to send DisplayPort keepalive on link open: {e}");
+        }
+        if let Err(e) = link.send_v1(
+            function::DISPLAYPORT as u8,
+            &msp::encode_displayport_clear(),
+        ) {
+            error!(target: "vtx", "failed to clear DisplayPort screen on link open: {e}");
+        }
+        *last_displayport_keepalive = Instant::now();
+        {
+            let mut osd = shared.osd.lock().unwrap();
+            osd.keepalive_at = Some(format_time_hms());
+            osd.canvas = None;
+        }
+        displayport_queue.clear();
+    }
+    Ok(link)
+}
+
+fn open_meter(port: &str, shared: &SharedHandles) -> Result<PowerMeter> {
+    let (kind, external_attenuation_db) = {
+        let meter_state = shared.meter.lock().unwrap();
+        (meter_state.kind, meter_state.external_attenuation_db)
+    };
+    PowerMeter::open(kind, port, external_attenuation_db)
+}
+
+/// Returns whether the VTX has just started replying.
+fn publish_vtx_port_state(shared: &SharedHandles, vtx: &DeviceConnection<MspLink>) -> bool {
+    let mut vtx_state = shared.vtx.lock().unwrap();
+    let previous = vtx_state.port_state;
+    let current = vtx.port_state(previous);
+    vtx_state.port_state = current;
+    let became_ready = current.is_ready() && !previous.is_ready();
+    if became_ready {
+        vtx_state.last_error = None;
+    }
+    became_ready
+}
+
+fn publish_meter_port_state(shared: &SharedHandles, meter: &DeviceConnection<PowerMeter>) {
+    let mut meter_state = shared.meter.lock().unwrap();
+    let previous = meter_state.port_state;
+    let current = meter.port_state(previous);
+    meter_state.port_state = current;
+    if current.is_ready() && !previous.is_ready() {
+        meter_state.last_error = None;
+    }
 }
 
 /// Returns whether the meter link was lost.

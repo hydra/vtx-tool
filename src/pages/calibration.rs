@@ -629,6 +629,7 @@ pub fn show(
         .as_ref()
         .map(|e| e.is_active())
         .unwrap_or(false);
+    let vtx_ready = shared.port_states().0.is_ready();
 
     let awaiting_freq_mhz = {
         let g = sweep.lock().unwrap();
@@ -756,6 +757,7 @@ pub fn show(
         .any(|(edited, orig)| level_fields_changed(edited, orig));
     let has_pending_changes = layout_changed || any_level_changed;
     let can_apply = !sweep_active
+        && vtx_ready
         && layout.is_some()
         && !sorted_freqs.is_empty()
         && !has_duplicate_freqs
@@ -936,7 +938,11 @@ pub fn show(
     }
 
     ui.horizontal(|ui| {
-        if ui.button("Refresh").clicked() {
+        if ui
+            .add_enabled(vtx_ready, egui::Button::new("Refresh"))
+            .on_disabled_hover_text(conn_status::VTX_NOT_READY_HINT)
+            .clicked()
+        {
             let _ = cmd_tx.send(Command::RefreshCalTable);
         }
 
@@ -1053,10 +1059,9 @@ pub fn show(
         page.use_ntc = false;
     }
     let any_checked = page.checked.values().any(|&v| v);
-    let overall_ready = {
+    let can_calibrate = {
         let (vtx_state, meter_state) = shared.port_states();
-        conn_status::OverallState::from_ports(vtx_state, meter_state)
-            == conn_status::OverallState::Ready
+        conn_status::OverallState::from_ports(vtx_state, meter_state).is_ready()
     };
     let debug = {
         let g = sweep.lock().unwrap();
@@ -1101,7 +1106,7 @@ pub fn show(
                             grid_label(ui, "Calibration");
                             ui.horizontal(|ui| {
                                 let automatic_enabled = !automatic_mode
-                                    && overall_ready
+                                    && can_calibrate
                                     && (manual_mode || any_checked);
                                 if ui
                                     .add_enabled(automatic_enabled, egui::Button::new("Automatic"))
@@ -1127,7 +1132,7 @@ pub fn show(
                                 }
 
                                 let manual_enabled =
-                                    !automatic_mode && !manual_mode && overall_ready && any_checked;
+                                    !automatic_mode && !manual_mode && can_calibrate && any_checked;
                                 if ui
                                     .add_enabled(manual_enabled, egui::Button::new("Manual"))
                                     .clicked()
@@ -1182,14 +1187,12 @@ pub fn show(
                                 }
                             }
 
-                            if any_checked && !overall_ready {
+                            if any_checked && !can_calibrate {
                                 grid_label(ui, "");
                                 ui.label(
-                                    egui::RichText::new(
-                                        "Both VTX and power meter must be Ready to calibrate.",
-                                    )
-                                    .weak()
-                                    .italics(),
+                                    egui::RichText::new(conn_status::NOT_READY_TO_CALIBRATE_HINT)
+                                        .weak()
+                                        .italics(),
                                 );
                                 ui.end_row();
                             }
@@ -1236,7 +1239,11 @@ pub fn show(
                         .show(ui, |ui| {
                             grid_label(ui, "");
                             if ui
-                                .add_enabled(!sweep_active, egui::Button::new("Send to VTX"))
+                                .add_enabled(
+                                    !sweep_active && vtx_ready,
+                                    egui::Button::new("Send to VTX"),
+                                )
+                                .on_disabled_hover_text(vtx_action_unavailable_reason(vtx_ready))
                                 .clicked()
                             {
                                 let _ = cmd_tx.send(Command::SendCalTableToVtx);
@@ -1245,7 +1252,11 @@ pub fn show(
 
                             grid_label(ui, "");
                             if ui
-                                .add_enabled(!sweep_active, egui::Button::new("Erase Calibration"))
+                                .add_enabled(
+                                    !sweep_active && vtx_ready,
+                                    egui::Button::new("Erase Calibration"),
+                                )
+                                .on_disabled_hover_text(vtx_action_unavailable_reason(vtx_ready))
                                 .clicked()
                             {
                                 page.show_erase_confirm_dialog = true;
@@ -1475,5 +1486,13 @@ pub fn show(
             page.show_erase_confirm_dialog = false;
             let _ = cmd_tx.send(Command::EraseCalibration);
         }
+    }
+}
+
+fn vtx_action_unavailable_reason(vtx_ready: bool) -> &'static str {
+    if vtx_ready {
+        "Not available during a calibration run."
+    } else {
+        conn_status::VTX_NOT_READY_HINT
     }
 }

@@ -1,4 +1,5 @@
 use crate::conn_status;
+use crate::connection_panel::ConnectionPanel;
 use crate::logging;
 use crate::logging::SharedLogs;
 use crate::pages;
@@ -113,10 +114,7 @@ pub struct App {
     dock_state: DockState<Page>,
     vtx_table_page: VtxTablePageState,
     calibration_page: CalibrationPageState,
-
-    vtx_port_input: String,
-    meter_port_input: String,
-    meter_kind: PowerMeterKind,
+    connection_panel: ConnectionPanel,
 }
 
 impl App {
@@ -145,9 +143,11 @@ impl App {
                 ..VtxTablePageState::default()
             },
             calibration_page,
-            vtx_port_input: initial_settings.vtx_port,
-            meter_port_input: initial_settings.meter_port,
-            meter_kind: initial_meter_kind,
+            connection_panel: ConnectionPanel::new(
+                initial_settings.vtx_port,
+                initial_settings.meter_port,
+                initial_meter_kind,
+            ),
         }
     }
 
@@ -158,10 +158,10 @@ impl App {
             self.dock_state.push_to_focused_leaf(page);
         }
         // Every time you navigate to Calibration, not just the first time
-        // the tab is created -- otherwise a refresh that landed while
-        // disconnected (or was missed for any other reason) never gets
-        // retried just by switching tabs away and back.
-        if page == Page::Calibration {
+        // the tab is created -- otherwise a refresh that was missed for any
+        // reason never gets retried just by switching tabs away and back.
+        let (vtx_state, _) = self.shared.port_states();
+        if page == Page::Calibration && vtx_state.is_ready() {
             let _ = self.cmd_tx.send(Command::RefreshCalTable);
         }
     }
@@ -250,118 +250,7 @@ impl eframe::App for App {
 
                 ui.separator();
                 egui::CollapsingHeader::new("Connection").default_open(true).show_unindented(ui, |ui| {
-                    let (vtx_state, meter_state) = self.shared.port_states();
-
-                    egui::Grid::new("connection_grid").num_columns(2).show(ui, |ui| {
-                        grid_label(ui, "VTX");
-                        conn_status::show_port(ui, vtx_state);
-                        ui.end_row();
-
-                        ui.add_enabled(
-                            vtx_state.is_idle(),
-                            egui::TextEdit::singleline(&mut self.vtx_port_input)
-                                .desired_width(100.0)
-                                .hint_text("VTX port"),
-                        );
-                        {
-                            let label = if vtx_state.is_ready() { "Disconnect" } else { "Connect" };
-                            if ui.small_button(label).clicked() {
-                                if vtx_state.is_ready() {
-                                    let _ = self.cmd_tx.send(Command::DisconnectVtx);
-                                } else if vtx_state.is_idle() {
-                                    let mut settings = AppSettings::load();
-                                    settings.vtx_port = self.vtx_port_input.clone();
-                                    let _ = settings.save();
-                                    let _ = self.cmd_tx.send(Command::ConnectVtx { port: self.vtx_port_input.clone() });
-                                }
-                            }
-                        }
-                        ui.end_row();
-
-                        grid_label(ui, "Power Meter");
-                        conn_status::show_port(ui, meter_state);
-                        ui.end_row();
-
-                        ui.add_enabled(
-                            meter_state.is_idle(),
-                            egui::TextEdit::singleline(&mut self.meter_port_input)
-                                .desired_width(100.0)
-                                .hint_text("Power meter port"),
-                        );
-                        {
-                            let label = if meter_state.is_ready() { "Disconnect" } else { "Connect" };
-                            if ui.small_button(label).clicked() {
-                                if meter_state.is_ready() {
-                                    let _ = self.cmd_tx.send(Command::DisconnectMeter);
-                                } else if meter_state.is_idle() {
-                                    let mut settings = AppSettings::load();
-                                    settings.meter_port = self.meter_port_input.clone();
-                                    let _ = settings.save();
-                                    let _ = self.cmd_tx.send(Command::ConnectMeter {
-                                        port: self.meter_port_input.clone(),
-                                        meter_kind: self.meter_kind,
-                                    });
-                                }
-                            }
-                        }
-                        ui.end_row();
-                    });
-
-                    ui.add_enabled_ui(meter_state.is_idle(), |ui| {
-                        egui::ComboBox::from_id_salt("meter_kind")
-                            .selected_text(self.meter_kind.name())
-                            .show_ui(ui, |ui| {
-                                for &kind in PowerMeterKind::ALL {
-                                    if ui
-                                        .selectable_value(&mut self.meter_kind, kind, kind.name())
-                                        .changed()
-                                    {
-                                        {
-                                            let mut meter = self.shared.meter.lock().unwrap();
-                                            meter.kind = kind;
-                                            meter.update_hz =
-                                                meter.update_hz.min(kind.max_update_hz() as f64);
-                                        }
-                                        let mut settings = AppSettings::load();
-                                        settings.meter_kind = kind;
-                                        let _ = settings.save();
-                                    }
-                                }
-                            });
-                    });
-
-                    let overall = conn_status::OverallState::from_ports(vtx_state, meter_state);
-                    let all_label = if overall == conn_status::OverallState::Ready { "Disconnect-all" } else { "Connect-all" };
-                    egui::Grid::new("overall_grid").num_columns(2).show(ui, |ui| {
-                        grid_label(ui, "Overall");
-                        conn_status::show_overall(ui, overall);
-                        ui.end_row();
-
-                        grid_label(ui, "");
-                        if ui.button(all_label).clicked() {
-                            if overall == conn_status::OverallState::Ready {
-                                let _ = self.cmd_tx.send(Command::DisconnectVtx);
-                                let _ = self.cmd_tx.send(Command::DisconnectMeter);
-                            } else {
-                                if vtx_state.is_idle() {
-                                    let mut settings = AppSettings::load();
-                                    settings.vtx_port = self.vtx_port_input.clone();
-                                    let _ = settings.save();
-                                    let _ = self.cmd_tx.send(Command::ConnectVtx { port: self.vtx_port_input.clone() });
-                                }
-                                if meter_state.is_idle() {
-                                    let mut settings = AppSettings::load();
-                                    settings.meter_port = self.meter_port_input.clone();
-                                    let _ = settings.save();
-                                    let _ = self.cmd_tx.send(Command::ConnectMeter {
-                                        port: self.meter_port_input.clone(),
-                                        meter_kind: self.meter_kind,
-                                    });
-                                }
-                            }
-                        }
-                        ui.end_row();
-                    });
+                    self.connection_panel.show(ui, &self.shared, &self.sweep, &self.cmd_tx);
                 });
 
                 ui.separator();
@@ -454,7 +343,12 @@ impl eframe::App for App {
                         ui.end_row();
 
                         grid_label(ui, "");
-                        if ui.button("Save").clicked() {
+                        let (vtx_state, _) = self.shared.port_states();
+                        if ui
+                            .add_enabled(vtx_state.is_ready(), egui::Button::new("Save"))
+                            .on_disabled_hover_text(conn_status::VTX_NOT_READY_HINT)
+                            .clicked()
+                        {
                             let _ = self.cmd_tx.send(Command::PushVtxConfig);
                         }
                         ui.end_row();
