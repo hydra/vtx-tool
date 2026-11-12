@@ -25,8 +25,6 @@ pub enum PowerMeterKind {
     TinySaUltra,
     ImmersionRcV1,
     ImmersionRcV2,
-    GenericManual,
-    GenericFullyProgrammable,
 }
 
 impl PowerMeterKind {
@@ -34,8 +32,6 @@ impl PowerMeterKind {
         PowerMeterKind::TinySaUltra,
         PowerMeterKind::ImmersionRcV1,
         PowerMeterKind::ImmersionRcV2,
-        PowerMeterKind::GenericManual,
-        PowerMeterKind::GenericFullyProgrammable,
     ];
 
     pub fn name(self) -> &'static str {
@@ -43,8 +39,6 @@ impl PowerMeterKind {
             PowerMeterKind::TinySaUltra => "tinySA Ultra",
             PowerMeterKind::ImmersionRcV1 => "ImmersionRC V1",
             PowerMeterKind::ImmersionRcV2 => "ImmersionRC V2",
-            PowerMeterKind::GenericManual => "Generic Manual",
-            PowerMeterKind::GenericFullyProgrammable => "Generic Fully Programmable",
         }
     }
 
@@ -53,8 +47,6 @@ impl PowerMeterKind {
             PowerMeterKind::TinySaUltra => "tinysa-ultra",
             PowerMeterKind::ImmersionRcV1 => "immersionrc-v1",
             PowerMeterKind::ImmersionRcV2 => "immersionrc-v2",
-            PowerMeterKind::GenericManual => "generic-manual",
-            PowerMeterKind::GenericFullyProgrammable => "generic-fully-programmable",
         }
     }
 
@@ -63,7 +55,6 @@ impl PowerMeterKind {
             PowerMeterKind::TinySaUltra => 115200,
             PowerMeterKind::ImmersionRcV1 => 115200,
             PowerMeterKind::ImmersionRcV2 => 115200,
-            PowerMeterKind::GenericManual | PowerMeterKind::GenericFullyProgrammable => 115200,
         }
     }
 
@@ -72,7 +63,6 @@ impl PowerMeterKind {
             PowerMeterKind::TinySaUltra => 5,
             PowerMeterKind::ImmersionRcV1 => 5,
             PowerMeterKind::ImmersionRcV2 => 5,
-            PowerMeterKind::GenericManual | PowerMeterKind::GenericFullyProgrammable => 1,
         }
     }
 
@@ -95,14 +85,6 @@ impl PowerMeterKind {
             },
             PowerMeterKind::ImmersionRcV2 => FrequencyCapability::ProgrammableBand {
                 bands_mhz: IMMERSIONRC_V2_FREQ_TABLE_MHZ.to_vec(),
-            },
-            PowerMeterKind::GenericManual => FrequencyCapability::Manual {
-                min_mhz: 5000,
-                max_mhz: 10000,
-            },
-            PowerMeterKind::GenericFullyProgrammable => FrequencyCapability::FullyProgrammable {
-                min_mhz: 5000,
-                max_mhz: 10000,
             },
         }
     }
@@ -155,7 +137,7 @@ pub fn parse_cli(s: &str) -> Result<PowerMeterKind, String> {
 
 enum MeterLink {
     TinySa(TinySa),
-    Line(LineLink),
+    ImmersionRc(ImmersionRc),
 }
 
 /// Readings are the power at the source, with the external attenuation between the source
@@ -175,11 +157,8 @@ impl PowerMeter {
             PowerMeterKind::TinySaUltra => {
                 MeterLink::TinySa(TinySa::open(path, external_attenuation_db)?)
             }
-            PowerMeterKind::ImmersionRcV1
-            | PowerMeterKind::ImmersionRcV2
-            | PowerMeterKind::GenericManual
-            | PowerMeterKind::GenericFullyProgrammable => {
-                MeterLink::Line(LineLink::open(path, kind.default_baud())?)
+            PowerMeterKind::ImmersionRcV1 | PowerMeterKind::ImmersionRcV2 => {
+                MeterLink::ImmersionRc(ImmersionRc::open(path, kind.default_baud())?)
             }
         };
         Ok(Self {
@@ -208,16 +187,8 @@ impl PowerMeter {
     pub fn read_dbm(&mut self, timeout: Duration) -> Result<f32> {
         match (&mut self.link, self.kind) {
             (MeterLink::TinySa(tinysa), _) => tinysa.read_dbm(timeout),
-            (
-                MeterLink::Line(line),
-                PowerMeterKind::ImmersionRcV1 | PowerMeterKind::ImmersionRcV2,
-            ) => Ok(line.read_dbm_immersionrc(timeout)? + self.external_attenuation_db),
-            (MeterLink::Line(_), kind) => {
-                log::warn!(target: "meter", "read_dbm not implemented for {} -- protocol unknown", kind.name());
-                bail!(
-                    "read_dbm not implemented for {} (protocol unknown)",
-                    kind.name()
-                );
+            (MeterLink::ImmersionRc(protocol), _) => {
+                Ok(protocol.read_dbm(timeout)? + self.external_attenuation_db)
             }
         }
     }
@@ -225,16 +196,8 @@ impl PowerMeter {
     pub fn check_alive(&mut self, timeout: Duration) -> Result<()> {
         match (&mut self.link, self.kind) {
             (MeterLink::TinySa(tinysa), _) => tinysa.check_alive(),
-            (
-                MeterLink::Line(line),
-                PowerMeterKind::ImmersionRcV1 | PowerMeterKind::ImmersionRcV2,
-            ) => line.send_and_read_line(b"V\r\n", timeout).map(|_| ()),
-            (MeterLink::Line(_), kind) => {
-                log::warn!(target: "meter", "check_alive not implemented for {} -- protocol unknown", kind.name());
-                bail!(
-                    "check_alive not implemented for {} (protocol unknown)",
-                    kind.name()
-                );
+            (MeterLink::ImmersionRc(protocol), _) => {
+                protocol.send_and_read_line(b"V\r\n", timeout).map(|_| ())
             }
         }
     }
@@ -242,31 +205,24 @@ impl PowerMeter {
     pub fn set_frequency(&mut self, freq_mhz: u32) -> Result<()> {
         match (&mut self.link, self.kind) {
             (MeterLink::TinySa(tinysa), _) => tinysa.set_frequency(freq_mhz),
-            (MeterLink::Line(_), PowerMeterKind::ImmersionRcV1) => {
+            (MeterLink::ImmersionRc(_), PowerMeterKind::ImmersionRcV1) => {
                 log::warn!(target: "meter", "set_frequency() called on ImmersionRC V1, which has no frequency-set API (ManualBand) -- ignoring");
                 Ok(())
             }
-            (MeterLink::Line(line), PowerMeterKind::ImmersionRcV2) => {
+            (MeterLink::ImmersionRc(protocol), _) => {
                 let idx = freq_to_v2_index(freq_mhz);
                 let cmd = format!("F{idx}\r\n");
-                line.send_and_read_line(cmd.as_bytes(), Duration::from_millis(300))
+                protocol
+                    .send_and_read_line(cmd.as_bytes(), Duration::from_millis(300))
                     .map(|_| ())
-            }
-            (MeterLink::Line(_), PowerMeterKind::GenericManual) => {
-                log::warn!(target: "meter", "set_frequency() called on a Manual-capability meter, which has no frequency-set API -- ignoring");
-                Ok(())
-            }
-            (MeterLink::Line(_), kind) => {
-                log::warn!(target: "meter", "set_frequency({freq_mhz}) not yet implemented for {} -- protocol unknown, no-op for now", kind.name());
-                Ok(())
             }
         }
     }
 
     pub fn read_peak_dbm(&mut self, timeout: Duration) -> Result<f32> {
         match (&mut self.link, self.kind) {
-            (MeterLink::Line(line), PowerMeterKind::ImmersionRcV2) => {
-                let line = line.send_and_read_line(b"E\r\n", timeout)?;
+            (MeterLink::ImmersionRc(protocol), PowerMeterKind::ImmersionRcV2) => {
+                let line = protocol.send_and_read_line(b"E\r\n", timeout)?;
                 let peak_dbm = line
                     .parse::<f32>()
                     .map_err(|e| anyhow::anyhow!("meter replied '{line}' (not a number): {e}"))?;
@@ -284,8 +240,8 @@ impl PowerMeter {
 
     pub fn read_frequency_raw(&mut self, timeout: Duration) -> Result<u32> {
         match (&mut self.link, self.kind) {
-            (MeterLink::Line(line), PowerMeterKind::ImmersionRcV2) => {
-                let line = line.send_and_read_line(b"F\r\n", timeout)?;
+            (MeterLink::ImmersionRc(protocol), PowerMeterKind::ImmersionRcV2) => {
+                let line = protocol.send_and_read_line(b"F\r\n", timeout)?;
                 line.parse::<u32>()
                     .map_err(|e| anyhow::anyhow!("meter replied '{line}' (not a number): {e}"))
             }
@@ -304,12 +260,12 @@ impl PowerMeter {
     }
 }
 
-/// Meters that answer each `\r\n`-terminated command with a single line.
-struct LineLink {
+/// ImmersionRC meters answer each `\r\n`-terminated command with a single line.
+struct ImmersionRc {
     reader: BufReader<Box<dyn serialport::SerialPort>>,
 }
 
-impl LineLink {
+impl ImmersionRc {
     fn open(path: &str, baud: u32) -> Result<Self> {
         let port = serialport::new(path, baud)
             .timeout(Duration::from_millis(300))
@@ -319,7 +275,7 @@ impl LineLink {
         })
     }
 
-    fn read_dbm_immersionrc(&mut self, timeout: Duration) -> Result<f32> {
+    fn read_dbm(&mut self, timeout: Duration) -> Result<f32> {
         let line = self.send_and_read_line(b"D\r\n", timeout)?;
         line.parse::<f32>()
             .map_err(|e| anyhow::anyhow!("meter replied '{line}' (not a number): {e}"))
