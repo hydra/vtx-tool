@@ -13,7 +13,8 @@
 //!   shows "Calibrating" instead of "Ready".
 //!
 //! Presentation: every row lives in one two-column grid so the columns line up. The left
-//! column holds labels and port inputs, the right column holds statuses and buttons. Groups
+//! column holds labels, the right column holds statuses, inputs and buttons. Each port input
+//! shares its cell with that device's Connect/Disconnect button. Groups
 //! of rows are separated by blank grid rows rather than spacers, which would sit outside the
 //! grid and break the alignment.
 
@@ -253,13 +254,26 @@ fn show_port_row(
     state: PortState,
     calibration_running: bool,
 ) -> Option<ConnectionAction> {
-    ui.add_enabled(
-        state.is_disconnected(),
-        egui::TextEdit::singleline(port)
-            .desired_width(PORT_INPUT_WIDTH)
-            .hint_text(hint),
-    );
+    grid_label(ui, "Port");
+    ui.horizontal(|ui| {
+        ui.add_enabled(
+            state.is_disconnected(),
+            egui::TextEdit::singleline(port)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(PORT_INPUT_WIDTH)
+                .hint_text(hint),
+        );
+        show_connection_button(ui, port, state, calibration_running)
+    })
+    .inner
+}
 
+fn show_connection_button(
+    ui: &mut egui::Ui,
+    port: &str,
+    state: PortState,
+    calibration_running: bool,
+) -> Option<ConnectionAction> {
     if state.is_disconnected() {
         let clicked = ui
             .add_enabled(has_port(port), egui::Button::new("Connect"))
