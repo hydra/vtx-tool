@@ -180,6 +180,16 @@ impl TinySa {
         }
     }
 
+    /// The screen is redrawn every couple of seconds so it shows what is being measured, at
+    /// the cost of the readings missed during each redraw.
+    pub fn suppress_screen_redraws(&self, is_suppressed: bool) {
+        self.sampler.suppress_screen_redraws(is_suppressed);
+    }
+
+    pub fn readings_per_second(&self) -> Option<f64> {
+        self.sampler.readings_per_second()
+    }
+
     pub fn set_frequency(&self, center_mhz: u32) -> Result<()> {
         self.sampler.request(Request::Tune { center_mhz })
     }

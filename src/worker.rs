@@ -29,6 +29,14 @@ pub fn calibration_running(sweep: &SharedSweep) -> bool {
         .is_some_and(|engine| engine.is_active())
 }
 
+fn calibration_measuring_automatically(sweep: &SharedSweep) -> bool {
+    sweep
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|engine| engine.is_measuring_automatically())
+}
+
 /// When the next power meter command may be sent, and what it should be.
 struct MeterSchedule {
     last_read: Instant,
@@ -1070,6 +1078,8 @@ pub fn spawn(
             let mut meter_replied = false;
             let meter_contact_stale = !meter.is_responding();
             if let Some(m) = meter.link.as_mut() {
+                // A redraw pauses the meter's readings, which automatic calibration relies on.
+                m.suppress_screen_redraws(calibration_measuring_automatically(&sweep));
                 let read_interval = {
                     let hz = shared.meter.lock().unwrap().update_hz.max(0.01);
                     Duration::from_secs_f64(1.0 / hz).max(meter_command_gap)
@@ -1160,6 +1170,7 @@ pub fn spawn(
                 }
             }
             publish_meter_port_state(&shared, &meter);
+            publish_meter_reading_rate(&shared, &meter);
 
             if let Some(port) = meter.port_due_for_reopen() {
                 match open_meter(&port, &shared) {
@@ -1265,6 +1276,14 @@ fn publish_meter_port_state(shared: &SharedHandles, meter: &DeviceConnection<Pow
     if current.is_ready() && !previous.is_ready() {
         meter_state.last_error = None;
     }
+}
+
+fn publish_meter_reading_rate(shared: &SharedHandles, meter: &DeviceConnection<PowerMeter>) {
+    let readings_per_second = meter
+        .link
+        .as_ref()
+        .and_then(PowerMeter::readings_per_second);
+    shared.meter.lock().unwrap().readings_per_second = readings_per_second;
 }
 
 enum MeterCommandOutcome {

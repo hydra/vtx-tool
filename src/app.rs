@@ -473,6 +473,16 @@ impl eframe::App for App {
                         ui.end_row();
                     });
                 });
+
+                ui.separator();
+                egui::CollapsingHeader::new("Meter Status").default_open(true).show_unindented(ui, |ui| {
+                    let readings_per_second = self.shared.meter.lock().unwrap().readings_per_second;
+                    egui::Grid::new("meter_status_grid").num_columns(2).show(ui, |ui| {
+                        grid_label(ui, "Read rate");
+                        ui.label(readings_per_second.map(|rate| format!("{rate:.1} /s")).unwrap_or_else(|| "—".to_string()));
+                        ui.end_row();
+                    });
+                });
                 });
             });
 

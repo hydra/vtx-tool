@@ -6,11 +6,16 @@ use super::shell::Shell;
 use super::TinySaError;
 use anyhow::Result;
 use std::io;
+use std::thread;
 use std::time::Duration;
 
 const ULTRA_FIRMWARE_PREFIX: &str = "tinySA4_";
 const SETUP_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const SCAN_COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// A 25-point sweep takes ~6 ms and a screen redraw ~120 ms. A `pause` that arrives before
+/// a sweep has completed only skips this redraw; the screen catches up on the next one.
+const SWEEP_AND_REDRAW_TIME: Duration = Duration::from_millis(200);
 
 /// A zero-span sweep: every point measures the same frequency, and the reading is the
 /// highest of them, so a pulse of the VTX's output is not missed between points.
@@ -127,6 +132,18 @@ impl Device {
             .into());
         }
         Ok(())
+    }
+
+    /// The firmware only redraws the trace after a sweep of its own has completed, which a
+    /// `scan` never counts as. Resuming lets it run and draw such a sweep. The `pause` then
+    /// aborts the sweep in progress, so the last sweep counts as incomplete again; otherwise
+    /// every later `scan` would also be redrawn, halving the scan rate. `waitscan 1` is not
+    /// used because it leaves the last sweep complete. See `assets/tinysa/README.md`,
+    /// "The screen only follows `scan` after a completed sweep".
+    pub(super) fn redraw_screen(&mut self) -> Result<()> {
+        self.execute("resume")?;
+        thread::sleep(SWEEP_AND_REDRAW_TIME);
+        self.execute("pause")
     }
 
     pub(super) fn read_peak_dbm(&mut self) -> Result<f32> {

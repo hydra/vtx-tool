@@ -1,9 +1,11 @@
+mod reading_rate;
 mod tinysa;
 
 use anyhow::{bail, Result};
+use reading_rate::ReadingRate;
 use serialport::ClearBuffer;
 use std::io::{BufRead, BufReader, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tinysa::TinySa;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -193,6 +195,22 @@ impl PowerMeter {
         }
     }
 
+    /// Only the tinySA has a screen that needs redrawing.
+    pub fn suppress_screen_redraws(&self, is_suppressed: bool) {
+        if let MeterLink::TinySa(tinysa) = &self.link {
+            tinysa.suppress_screen_redraws(is_suppressed);
+        }
+    }
+
+    /// Readings the meter itself delivers, which for the tinySA is its scan rate, not the
+    /// rate at which the averaged value is read from it.
+    pub fn readings_per_second(&self) -> Option<f64> {
+        match &self.link {
+            MeterLink::TinySa(tinysa) => tinysa.readings_per_second(),
+            MeterLink::ImmersionRc(protocol) => protocol.reading_rate.per_second(Instant::now()),
+        }
+    }
+
     pub fn check_alive(&mut self, timeout: Duration) -> Result<()> {
         match (&mut self.link, self.kind) {
             (MeterLink::TinySa(tinysa), _) => tinysa.check_alive(),
@@ -223,6 +241,7 @@ impl PowerMeter {
 /// ImmersionRC meters answer each `\r\n`-terminated command with a single line.
 struct ImmersionRc {
     reader: BufReader<Box<dyn serialport::SerialPort>>,
+    reading_rate: ReadingRate,
 }
 
 impl ImmersionRc {
@@ -232,13 +251,17 @@ impl ImmersionRc {
             .open()?;
         Ok(Self {
             reader: BufReader::new(port),
+            reading_rate: ReadingRate::default(),
         })
     }
 
     fn read_dbm(&mut self, timeout: Duration) -> Result<f32> {
         let line = self.send_and_read_line(b"D\r\n", timeout)?;
-        line.parse::<f32>()
-            .map_err(|e| anyhow::anyhow!("meter replied '{line}' (not a number): {e}"))
+        let dbm = line
+            .parse::<f32>()
+            .map_err(|e| anyhow::anyhow!("meter replied '{line}' (not a number): {e}"))?;
+        self.reading_rate.record(Instant::now());
+        Ok(dbm)
     }
 
     fn send_and_read_line(&mut self, cmd: &[u8], timeout: Duration) -> Result<String> {

@@ -884,6 +884,10 @@ impl SweepEngine {
         }
     }
 
+    pub fn is_measuring_automatically(&self) -> bool {
+        matches!(&self.state, EngineState::Automatic(_))
+    }
+
     pub fn is_automatic_mode(&self) -> bool {
         match &self.state {
             EngineState::Automatic(_) => true,

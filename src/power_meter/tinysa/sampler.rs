@@ -2,6 +2,7 @@
 //! the worker loop that also drives the VTX.
 
 use super::device::Device;
+use crate::power_meter::reading_rate::ReadingRate;
 use anyhow::Result;
 use std::collections::VecDeque;
 use std::io;
@@ -12,6 +13,9 @@ use std::time::{Duration, Instant};
 
 pub(super) const SCAN_INTERVAL: Duration = Duration::from_millis(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Each redraw stops scanning for ~200 ms, so redrawing more often costs readings.
+const SCREEN_REDRAW_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Request {
@@ -55,6 +59,8 @@ struct Sample {
 #[derive(Default)]
 struct SamplerState {
     samples: VecDeque<Sample>,
+    reading_rate: ReadingRate,
+    is_screen_redraw_suppressed: bool,
     last_contact: Option<Instant>,
     link_failure: Option<LinkFailure>,
 }
@@ -101,6 +107,15 @@ impl Sampler {
             Some(failure) => Err(failure.to_error()),
             None => Ok(state.last_contact),
         }
+    }
+
+    /// Unlike the samples, this is not reset by a retune, so it shows what a retune costs.
+    pub(super) fn readings_per_second(&self) -> Option<f64> {
+        lock(&self.state).reading_rate.per_second(Instant::now())
+    }
+
+    pub(super) fn suppress_screen_redraws(&self, is_suppressed: bool) {
+        lock(&self.state).is_screen_redraw_suppressed = is_suppressed;
     }
 
     /// Waits for the sampler thread to carry out the request between two scans.
@@ -152,6 +167,7 @@ fn lock(state: &Mutex<SamplerState>) -> MutexGuard<'_, SamplerState> {
 
 fn run(mut device: Device, state: &Mutex<SamplerState>, requests: &Receiver<PendingRequest>) {
     let mut next_scan = Instant::now();
+    let mut next_screen_redraw = Instant::now();
     let mut is_failing = false;
     loop {
         match requests.try_recv() {
@@ -164,6 +180,7 @@ fn run(mut device: Device, state: &Mutex<SamplerState>, requests: &Receiver<Pend
                 if is_stopping {
                     break;
                 }
+                next_screen_redraw = Instant::now();
                 continue;
             }
             Err(TryRecvError::Disconnected) => break,
@@ -171,6 +188,14 @@ fn run(mut device: Device, state: &Mutex<SamplerState>, requests: &Receiver<Pend
         }
         if scan_once(&mut device, state, &mut is_failing).is_some() {
             break;
+        }
+        let is_screen_redraw_due =
+            Instant::now() >= next_screen_redraw && !lock(state).is_screen_redraw_suppressed;
+        if is_screen_redraw_due {
+            next_screen_redraw = Instant::now() + SCREEN_REDRAW_INTERVAL;
+            if redraw_screen(&mut device, state).is_some() {
+                break;
+            }
         }
         next_scan = wait_for_next_scan(next_scan);
     }
@@ -193,6 +218,15 @@ fn carry_out(device: &mut Device, state: &Mutex<SamplerState>, request: Request)
 }
 
 /// Returns the link failure that should stop the sampler, if any.
+fn redraw_screen(device: &mut Device, state: &Mutex<SamplerState>) -> Option<LinkFailure> {
+    let result = device.redraw_screen();
+    if let Err(e) = &result {
+        log::warn!(target: "meter", "tinySA screen redraw failed. error: '{e}'");
+    }
+    record_outcome(state, &result)
+}
+
+/// Returns the link failure that should stop the sampler, if any.
 fn scan_once(
     device: &mut Device,
     state: &Mutex<SamplerState>,
@@ -206,6 +240,7 @@ fn scan_once(
             }
             let taken_at = Instant::now();
             let mut state = lock(state);
+            state.reading_rate.record(taken_at);
             state.samples.push_back(Sample {
                 taken_at,
                 dbm: *dbm,

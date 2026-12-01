@@ -85,7 +85,8 @@ F34–F38 were added after the verification baseline, from firmware source revie
 
 Claims below that are **not** covered by the script were verified by source review only:
 `trigger` level units, `scanraw` frequency spacing and option bits, `hop` level not being
-unit-converted, `abort on` behaviour, `reset dfu`, `resume {n}`, the `keypad active` / USB disk /
+unit-converted, `abort on` behaviour, `reset dfu`, `resume {n}`, `waitscan`, the screen only
+following `scan` after a completed sweep, the `keypad active` / USB disk /
 firmware update refusals, and the number parser details.
 
 ## Transport and framing (verified)
@@ -528,6 +529,36 @@ ch>
   at a 20 ms interval achieved 20–40 scans per second, not 50.
 - The first `scan` after a settings change (e.g. `ext_gain`) takes ~150 ms.
 
+### The screen only follows `scan` after a completed sweep
+
+Source: `main.c` at `7378eb8`, `Thread1` (the sweep thread), `cmd_scan`, `cmd_waitscan`,
+`cmd_resume`. Source review only; observed symptom below.
+
+- The sweep thread only recalculates the on-screen trace (`plot_into_index(measured)` and
+  `REDRAW_CELLS`) when the global `completed` is true. `completed` is only assigned by the
+  sweep thread's own sweep (`completed = sweep(true)`, or the self test); `cmd_scan` calls
+  `sweep()` directly and never sets it.
+- While paused, `completed` keeps whatever the last sweep of the device's own returned. A
+  `CMD_WAIT_MUTEX` command (or `pause`) that arrives mid-sweep aborts that sweep, so it returns
+  `false`. After a connection or a settings change the screen then keeps showing the old trace,
+  drawn with the old point count, however many `scan`s follow. Observed on the device: after a
+  sweep change the screen kept drawing part of the previous line.
+- Once `completed` is true, every later shell command is followed by `plot_into_index` and a
+  redraw, so each `scan` appears on the screen while the sweep stays paused. Each `scan` then
+  waits for the previous redraw. Observed in the application: 11 readings per second against
+  23–27 with `completed` false.
+- `waitscan 1` runs in the shell thread (not `CMD_WAIT_MUTEX`), pauses, calls `resume_once(1)`
+  so the sweep thread runs one sweep of its own, polls every 100 ms until that sweep has
+  finished, then replies with just the prompt. It leaves `completed` true, so it costs the scan
+  rate from then on.
+- `resume`, a delay long enough for one sweep and its redraw, then `pause` draws the screen
+  and leaves `completed` false: `pause` is a `CMD_WAIT_MUTEX` command, so it aborts the sweep in
+  progress, or the next one if it arrives during a redraw. A `pause` that lands in the few
+  milliseconds between the end of a sweep and the sweep thread's shell check leaves `completed`
+  true; the next `resume`/`pause` clears it again.
+- The application does `resume`, 200 ms, `pause` every 2 s, and straight after connecting,
+  retuning or changing the attenuation, but not while an automatic calibration is measuring.
+
 ### Why the application controls the scans
 
 The application pauses the sweep and starts every scan itself (`scan`, then `data 2`), rather
@@ -536,7 +567,7 @@ device (tinySA Ultra, firmware 7378eb8, VTX on 5800 MHz through a 30 dB attenuat
 
 | Approach | Readings per second | Screen | Outcome |
 |---|---|---|---|
-| Pause, then `scan` + `data 2` per reading (this one) | 20–40 | Paused | Every reading is a complete, new scan. |
+| Pause, then `scan` + `data 2` per reading (this one) | 20–40 | Paused, redrawn every 2 s (see above) | Every reading is a complete, new scan. |
 | `scan` + `data 2` + `resume` per reading | ~3.5 | Live | Too slow: every `CMD_WAIT_MUTEX` command waits for the running sweep and screen redraw, so `scan` took ~149 ms and `data 2` ~121 ms. A retune took ~590 ms. |
 | Sweep left running, `marker 1` polled every 50 ms (branch `tinysa-attempt-2`) | ~18 marker updates | Live | Stable at first, then large dips in the averaged reading. |
 
@@ -559,7 +590,8 @@ sweep happens:
 With the application controlling the scans, every reading is exactly one complete scan made
 after the previous reading, the rate is set by the application rather than by the screen
 redraw, and more real readings fall within each averaging window. The cost is that the
-tinySA's screen shows a paused sweep while the application is connected.
+tinySA's screen shows a paused sweep while the application is connected, redrawn every 2 s
+(see "The screen only follows `scan` after a completed sweep").
 
 The dips are also visible in the waveform on the tinySA's own screen, so they are real
 measurements, not an artefact of the averaging; their cause (the VTX's signal or the tinySA)

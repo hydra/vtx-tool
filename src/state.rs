@@ -33,6 +33,7 @@ pub struct MeterState {
     pub last_dbm: Option<f32>,
     pub power_history: VecDeque<(f64, f32)>,
     pub reading_seq: u64,
+    pub readings_per_second: Option<f64>,
 }
 
 impl Default for MeterState {
@@ -47,6 +48,7 @@ impl Default for MeterState {
             last_dbm: None,
             power_history: VecDeque::new(),
             reading_seq: 0,
+            readings_per_second: None,
         }
     }
 }
