@@ -695,20 +695,25 @@ impl SweepEngine {
                     self.state = EngineState::AwaitingFreqConfirm { freq_mhz, resume };
                 }
             }
-            FrequencyCapability::ProgrammableBand { bands_mhz } => {
-                let band = nearest_band(&bands_mhz, freq_mhz as u32);
-                debug!(target: "vtx", "[sweep] requesting meter retune to nearest band {band}MHz (for VTX freq {freq_mhz}MHz)");
-                self.pending_meter_frequency = Some(band);
-                self.state = not_confirming_state;
-                self.pending_frequency_push = Some(freq_mhz);
-            }
-            FrequencyCapability::FullyProgrammable { .. } => {
-                debug!(target: "vtx", "[sweep] requesting meter retune to {freq_mhz}MHz");
-                self.pending_meter_frequency = Some(freq_mhz as u32);
+            FrequencyCapability::ProgrammableBand { .. }
+            | FrequencyCapability::FullyProgrammable { .. } => {
+                self.request_meter_retune(freq_mhz);
                 self.state = not_confirming_state;
                 self.pending_frequency_push = Some(freq_mhz);
             }
         }
+    }
+
+    fn request_meter_retune(&mut self, freq_mhz: u16) {
+        let meter_freq_mhz = match &self.meter_capability {
+            FrequencyCapability::ProgrammableBand { bands_mhz } => {
+                nearest_band(bands_mhz, freq_mhz as u32)
+            }
+            FrequencyCapability::FullyProgrammable { .. } => freq_mhz as u32,
+            FrequencyCapability::Manual { .. } | FrequencyCapability::ManualBand { .. } => return,
+        };
+        debug!(target: "vtx", "[sweep] requesting meter retune to {meter_freq_mhz}MHz (for VTX freq {freq_mhz}MHz)");
+        self.pending_meter_frequency = Some(meter_freq_mhz);
     }
 
     pub fn confirm_frequency(&mut self) {
@@ -1752,6 +1757,10 @@ impl SweepEngine {
             ResumeMode::Manual => EngineState::Manual,
         };
         self.pending_frequency_push = Some(freq_mhz);
+        // A reopened meter port may have reset the meter (the tinySA is reset on every
+        // connection), and the meter can drop and reconnect while paused for a VTX loss,
+        // so it is always retuned rather than only for a meter loss.
+        self.request_meter_retune(freq_mhz);
     }
 
     pub fn force_connection_lost(&mut self, reason: ConnectionLossReason) {
@@ -2115,4 +2124,60 @@ pub fn safe_state_payload(table: &VtxTableConfig, selection: &VtxSelectionState)
     let mut sel = *selection;
     sel.pitmode = true;
     sel.encode_vtx_config_response(table)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn engine_with_tinysa_style_meter() -> SweepEngine {
+        let mut engine = SweepEngine::new(
+            vec![1],
+            vec![5800, 5900],
+            10.0,
+            false,
+            HashMap::from([(1, 25)]),
+            5,
+            Duration::from_secs(0),
+            false,
+        );
+        engine.start(FrequencyCapability::FullyProgrammable {
+            min_mhz: 1,
+            max_mhz: 6000,
+        });
+        engine
+    }
+
+    #[test]
+    fn resuming_after_a_meter_dropout_retunes_the_meter_to_the_current_frequency() {
+        let mut engine = engine_with_tinysa_style_meter();
+        engine.freq_idx = 1;
+        engine.state = EngineState::Automatic(AutomaticStep::EnteringPoint);
+        engine.pending_meter_frequency = None;
+
+        engine.force_connection_lost(ConnectionLossReason::Meter);
+        engine.auto_resume(1, 5900, 0, ConnectionLossReason::Meter);
+
+        assert_eq!(engine.pending_meter_frequency, Some(5900));
+        assert!(matches!(
+            engine.state,
+            EngineState::Automatic(AutomaticStep::EnteringPoint)
+        ));
+    }
+
+    #[test]
+    fn resuming_with_a_manually_tuned_meter_requests_no_retune() {
+        let mut engine = engine_with_tinysa_style_meter();
+        engine.meter_capability = FrequencyCapability::Manual {
+            min_mhz: 1,
+            max_mhz: 6000,
+        };
+        engine.state = EngineState::Automatic(AutomaticStep::EnteringPoint);
+        engine.pending_meter_frequency = None;
+
+        engine.force_connection_lost(ConnectionLossReason::Meter);
+        engine.auto_resume(1, 5800, 0, ConnectionLossReason::Meter);
+
+        assert_eq!(engine.pending_meter_frequency, None);
+    }
 }
