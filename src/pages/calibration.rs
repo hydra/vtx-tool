@@ -83,6 +83,9 @@ pub struct CalibrationPageState {
     // Levels popped off entries_edit by a shrink, restored (in reverse
     // order) by a subsequent grow -- see removed_frequencies above.
     removed_levels: Vec<msp::PaCalibration>,
+    // None until the user drags the divider under the table, so the table
+    // keeps tracking DEFAULT_VISIBLE_ROWS as the level count changes.
+    table_rows_height: Option<f32>,
 }
 
 impl Default for CalibrationPageState {
@@ -104,6 +107,7 @@ impl Default for CalibrationPageState {
             last_synced_pa_table: Vec::new(),
             entries_edit: Vec::new(),
             removed_levels: Vec::new(),
+            table_rows_height: None,
         }
     }
 }
@@ -287,6 +291,49 @@ fn col_widths(freq_point_count: usize) -> Vec<f32> {
 const GROUP_ROW_HEIGHT: f32 = 18.0;
 const HEADER_ROW_HEIGHT: f32 = 18.0;
 const DATA_ROW_HEIGHT: f32 = 20.0;
+const DEFAULT_VISIBLE_ROWS: usize = 10;
+const TABLE_DIVIDER_HEIGHT: f32 = 8.0;
+
+fn visible_rows_height(requested: Option<f32>, num_rows: usize) -> f32 {
+    let all_rows_height = num_rows.max(1) as f32 * DATA_ROW_HEIGHT;
+    let default_height = num_rows.clamp(1, DEFAULT_VISIBLE_ROWS) as f32 * DATA_ROW_HEIGHT;
+    requested
+        .unwrap_or(default_height)
+        .clamp(DATA_ROW_HEIGHT, all_rows_height)
+}
+
+// egui's default scroll bars float over the content instead of taking up
+// space, so without this reservation the table's horizontal scroll bar
+// covers its last visible row.
+fn horizontal_scroll_bar_height(ui: &egui::Ui) -> f32 {
+    let scroll = &ui.spacing().scroll;
+    scroll.bar_width + scroll.bar_inner_margin + scroll.bar_outer_margin
+}
+
+/// A horizontal drag handle; dragging it changes `rows_height`, double-clicking
+/// resets it to the default.
+fn table_divider(ui: &mut egui::Ui, rows_height: &mut Option<f32>, current_height: f32) {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), TABLE_DIVIDER_HEIGHT),
+        egui::Sense::click_and_drag(),
+    );
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .on_hover_text("Drag to show more or fewer power levels, double-click to reset.");
+    if response.double_clicked() {
+        *rows_height = None;
+    } else if response.dragged() {
+        // Start from the clamped height, so dragging past either limit
+        // responds immediately when the drag direction reverses.
+        *rows_height = Some(current_height + response.drag_delta().y);
+    }
+    let stroke = if response.hovered() || response.dragged() {
+        ui.style().interact(&response).fg_stroke
+    } else {
+        ui.visuals().widgets.noninteractive.bg_stroke
+    };
+    ui.painter().hline(rect.x_range(), rect.center().y, stroke);
+}
 
 struct PaTableDelegate<'a> {
     // A mutable borrow of the page's persistent edit buffer, not an owned
@@ -917,8 +964,12 @@ pub fn show(
                 egui_table::Column::new(w).resizable(false).range(range)
             })
             .collect();
-        let num_rows = delegate.entries.len() as f32;
-        let table_height = GROUP_ROW_HEIGHT + HEADER_ROW_HEIGHT + num_rows * DATA_ROW_HEIGHT + 4.0;
+        let rows_height = visible_rows_height(page.table_rows_height, delegate.entries.len());
+        let table_height = GROUP_ROW_HEIGHT
+            + HEADER_ROW_HEIGHT
+            + rows_height
+            + horizontal_scroll_bar_height(ui)
+            + 4.0;
         ui.allocate_ui(egui::vec2(ui.available_width(), table_height), |ui| {
             egui_table::Table::new()
                 .id_salt("pa_table")
@@ -935,6 +986,7 @@ pub fn show(
                 ])
                 .show(ui, &mut delegate);
         });
+        table_divider(ui, &mut page.table_rows_height, rows_height);
     }
 
     ui.horizontal(|ui| {
