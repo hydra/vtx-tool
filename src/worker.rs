@@ -1018,7 +1018,8 @@ pub fn spawn(
                             engine.pending_meter_frequency = None;
                             match m.set_frequency(freq) {
                                 Ok(()) => {
-                                    debug!(target: "meter", "set_frequency({freq}) requested")
+                                    debug!(target: "meter", "set_frequency({freq}) requested");
+                                    meter.mark_seen();
                                 }
                                 Err(e) => error!(target: "meter", "set_frequency failed: {e}"),
                             }
@@ -1061,8 +1062,9 @@ pub fn spawn(
             }
 
             // One serial command to the meter per loop iteration, never closer than
-            // `meter_command_gap` to the previous one. A power read doubles as an
-            // aliveness signal; `check_alive` only fills in when a read isn't due and
+            // `meter_command_gap` to the previous one. Every acknowledged command doubles
+            // as an aliveness signal, because a retune can occupy the meter for longer than
+            // the response window; `check_alive` only fills in when a read isn't due and
             // the last confirmed contact has gone stale.
             let mut meter_link_lost = false;
             let mut meter_replied = false;
@@ -1086,7 +1088,11 @@ pub fn spawn(
                     // A sweep, including one paused by a VTX reconnect, tunes the meter
                     // to its own calibration frequencies.
                     if m.kind().can_set_frequency() && !calibration_running(&sweep) {
-                        meter_link_lost = tune_meter_to_vtx_frequency(m, frequency_mhz);
+                        match tune_meter_to_vtx_frequency(m, frequency_mhz) {
+                            MeterCommandOutcome::Replied => meter_replied = true,
+                            MeterCommandOutcome::NoReply => {}
+                            MeterCommandOutcome::LinkLost => meter_link_lost = true,
+                        }
                         meter_schedule.last_command = Instant::now();
                     }
                 } else if command_allowed && external_attenuation_changed {
@@ -1094,7 +1100,8 @@ pub fn spawn(
                     meter_schedule.last_command = Instant::now();
                     match result {
                         Ok(()) => {
-                            debug!(target: "meter", "External attenuation applied. external_attenuation_db: {wanted_external_attenuation_db:.1}")
+                            debug!(target: "meter", "External attenuation applied. external_attenuation_db: {wanted_external_attenuation_db:.1}");
+                            meter_replied = true;
                         }
                         Err(e) if is_hard_meter_error(&e) => {
                             error!(target: "meter", "power meter link error, disconnecting: {e}");
@@ -1260,20 +1267,25 @@ fn publish_meter_port_state(shared: &SharedHandles, meter: &DeviceConnection<Pow
     }
 }
 
-/// Returns whether the meter link was lost.
-fn tune_meter_to_vtx_frequency(meter: &mut PowerMeter, frequency_mhz: u32) -> bool {
+enum MeterCommandOutcome {
+    Replied,
+    NoReply,
+    LinkLost,
+}
+
+fn tune_meter_to_vtx_frequency(meter: &mut PowerMeter, frequency_mhz: u32) -> MeterCommandOutcome {
     match meter.set_frequency(frequency_mhz) {
         Ok(()) => {
             debug!(target: "meter", "Meter tuned to the VTX frequency. frequency_mhz: {frequency_mhz}");
-            false
+            MeterCommandOutcome::Replied
         }
         Err(e) if is_hard_meter_error(&e) => {
             error!(target: "meter", "power meter link error, disconnecting: {e}");
-            true
+            MeterCommandOutcome::LinkLost
         }
         Err(e) => {
             error!(target: "meter", "Failed to tune the meter to the VTX frequency. frequency_mhz: {frequency_mhz}, error: '{e}'");
-            false
+            MeterCommandOutcome::NoReply
         }
     }
 }
