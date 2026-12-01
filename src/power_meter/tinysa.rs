@@ -1,8 +1,10 @@
 //! tinySA Ultra used as a power meter: zero-span scans of 25 points at the VTX frequency,
 //! reporting a moving average of the peak of each scan.
 //!
-//! `Shell` handles the command/prompt exchange on the serial port and `Device` runs the
-//! command sequences. `Sampler` moves the `Device` onto its own `tinysa-sampler` thread, which
+//! `Shell` handles the command/prompt exchange on the serial port and checks that each reply
+//! echoes the command it answers. `Device` runs the command sequences: every connection resets
+//! the tinySA to its defaults, because it keeps its state across a USB replug, and every
+//! setting that can be queried is read back after it is sent (`readback`). `Sampler` moves the `Device` onto its own `tinysa-sampler` thread, which
 //! runs `scan` + `data 2` every 20 ms (20-40 Hz in practice) and keeps the last 2 s of peaks.
 //! The sweep stays paused so every sample is one complete, fresh scan; the README section
 //! "Why the application controls the scans" explains why.
@@ -19,6 +21,7 @@
 //! The protocol is documented, with firmware references, in `assets/tinysa/README.md`.
 
 mod device;
+mod readback;
 mod sampler;
 mod shell;
 
@@ -62,6 +65,20 @@ pub enum TinySaError {
         requested_hz: u64,
         frequencies: Vec<u64>,
     },
+    SettingNotApplied {
+        command: String,
+        query: &'static str,
+        expected: String,
+        reply: String,
+    },
+    ReplyOutOfSync {
+        command: String,
+        received: String,
+    },
+    CommandTooLong {
+        command: String,
+        max_length: usize,
+    },
 }
 
 impl fmt::Display for TinySaError {
@@ -91,6 +108,28 @@ impl fmt::Display for TinySaError {
                 frequencies.len(),
                 frequencies.first().copied().unwrap_or_default(),
                 frequencies.last().copied().unwrap_or_default(),
+            ),
+            TinySaError::SettingNotApplied {
+                command,
+                query,
+                expected,
+                reply,
+            } => write!(
+                f,
+                "tinySA setting did not take effect. command: '{command}', query: '{query}', expected: '{expected}', reply: '{}'",
+                reply.escape_debug()
+            ),
+            TinySaError::ReplyOutOfSync { command, received } => write!(
+                f,
+                "tinySA reply did not echo the command. command: '{command}', received: '{}'",
+                received.escape_debug()
+            ),
+            TinySaError::CommandTooLong {
+                command,
+                max_length,
+            } => write!(
+                f,
+                "tinySA command is longer than the device accepts. command: '{command}', max_length: '{max_length}'"
             ),
         }
     }

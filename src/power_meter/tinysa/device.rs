@@ -1,6 +1,7 @@
 //! The command sequences for using a tinySA Ultra as a power meter, as described in
 //! `assets/tinysa/README.md`, "Command sequence for power level monitoring".
 
+use super::readback::Readback;
 use super::shell::Shell;
 use super::TinySaError;
 use anyhow::Result;
@@ -15,29 +16,67 @@ const SCAN_COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
 /// highest of them, so a pulse of the VTX's output is not missed between points.
 pub(super) const SCAN_POINTS: usize = 25;
 
-/// MEASURE → OFF, by 1-based menu position (`cmd_menu` in `main.c`). There is no dedicated
-/// command to leave a measurement mode. A position of 0 is silently ignored by the firmware
-/// (`current_menu_item` rejects negative indexes), so `menu 8 0` does not do this.
-const DISABLE_MEASUREMENT_MODE: &str = "menu 8 1";
+/// The tinySA keeps its state across a USB replug, including settings this driver cannot
+/// read back (trace averaging, trigger, LNA, AGC, VBW, ...), so every connection starts by
+/// resetting them. `menu 8 8 4` (MEASURE → MORE → CHANNEL POWER) is the only way to reach
+/// the firmware's `reset_settings()` that does not overwrite the startup preset; it resets
+/// within the current mode, hence `mode low input` first. `menu 8 1` (MEASURE → OFF) then
+/// leaves Channel Power mode; `menu 8 0` would be silently ignored by the firmware.
+/// See `assets/tinysa/README.md`, "Resetting to a known state".
+const RESET_TO_DEFAULTS: &[&str] = &["mode low input", "menu 8 8 4", "menu 8 1"];
 
-/// `ultra on` must precede any measurement above ~900 MHz and is not stored in presets.
+struct Setting {
+    command: &'static str,
+    readback: Option<Readback>,
+}
+
+impl Setting {
+    const fn confirmed_by(command: &'static str, readback: Readback) -> Self {
+        Self {
+            command,
+            readback: Some(readback),
+        }
+    }
+
+    /// For settings the tinySA cannot report; `RESET_TO_DEFAULTS` is what guards them.
+    const fn unconfirmed(command: &'static str) -> Self {
+        Self {
+            command,
+            readback: None,
+        }
+    }
+}
+
+const fn trace_visibility(command: &'static str, trace: u8, is_visible: bool) -> Setting {
+    Setting::confirmed_by(command, Readback::TraceVisible { trace, is_visible })
+}
+
+/// `ultra on` must precede any measurement above ~900 MHz and is not reset by
+/// `RESET_TO_DEFAULTS`. It cannot be queried, but `tune` detects it being off.
 /// `rbw 850` is the widest filter, so the whole of the VTX's carrier is measured.
 /// `spur off` and `repeat 1` shorten the scan.
+/// The traces are shown before the unit and reference level are set because the `trace`
+/// query only reports those for visible traces.
 /// `trace dBm` because `data 2` reports values in the current trace unit.
 /// `trace reflevel 30` stops the on-screen trace jumping around with automatic scaling.
-const MEASUREMENT_SETUP: &[&str] = &[
-    "ultra on",
-    "attenuate 30",
-    "rbw 850",
-    "spur off",
-    "repeat 1",
-    "trace dBm",
-    "trace reflevel 30",
-    "trace 1 view on",
-    "trace 2 view off",
-    "trace 3 view off",
-    "trace 4 view off",
+const MEASUREMENT_SETUP: &[Setting] = &[
+    Setting::unconfirmed("ultra on"),
+    Setting::confirmed_by("attenuate 30", Readback::AttenuationDb(30.0)),
+    Setting::confirmed_by("rbw 850", Readback::ResolutionBandwidthHz(850_000.0)),
+    Setting::unconfirmed("spur off"),
+    Setting::unconfirmed("repeat 1"),
+    trace_visibility("trace 1 view on", 1, true),
+    trace_visibility("trace 2 view off", 2, false),
+    trace_visibility("trace 3 view off", 3, false),
+    trace_visibility("trace 4 view off", 4, false),
+    Setting::confirmed_by("trace dBm", Readback::TraceUnit("dBm")),
+    Setting::confirmed_by("trace reflevel 30", Readback::TraceReferenceLevelDb(30.0)),
 ];
+
+enum ReadbackOutcome {
+    Matches,
+    Differs { reply: String },
+}
 
 pub(super) struct Device {
     shell: Shell,
@@ -49,9 +88,11 @@ impl Device {
             shell: Shell::open(path)?,
         };
         device.verify_ultra()?;
-        device.execute(DISABLE_MEASUREMENT_MODE)?;
-        for command in MEASUREMENT_SETUP {
+        for command in RESET_TO_DEFAULTS {
             device.execute(command)?;
+        }
+        for setting in MEASUREMENT_SETUP {
+            device.apply(setting.command, setting.readback)?;
         }
         device.set_external_attenuation_db(external_attenuation_db)?;
         device.tune(center_mhz)?;
@@ -65,7 +106,10 @@ impl Device {
         external_attenuation_db: f32,
     ) -> Result<()> {
         let external_gain_db = 0.0 - external_attenuation_db;
-        self.execute(&format!("ext_gain {external_gain_db:.2}"))
+        self.apply(
+            &format!("ext_gain {external_gain_db:.2}"),
+            Some(Readback::ExternalGainDb(external_gain_db)),
+        )
     }
 
     /// The sweep is verified because multi-band mode and ULTRA being off both ignore or
@@ -123,6 +167,44 @@ impl Device {
             .map(|line| line.trim().parse::<u64>().ok())
             .collect::<Option<Vec<_>>>();
         frequencies.ok_or_else(|| unexpected_reply(command, reply, "one frequency in Hz per line"))
+    }
+
+    /// A setting that does not read back as expected is sent once more, in case the first
+    /// one was lost, before giving up.
+    fn apply(&mut self, command: &str, readback: Option<Readback>) -> Result<()> {
+        self.execute(command)?;
+        let Some(readback) = readback else {
+            return Ok(());
+        };
+        if let ReadbackOutcome::Matches = self.read_back(readback)? {
+            return Ok(());
+        }
+        log::warn!(target: "meter", "tinySA setting did not read back as expected, sending it again. command: '{command}', expected: '{readback}'");
+        self.execute(command)?;
+        match self.read_back(readback)? {
+            ReadbackOutcome::Matches => Ok(()),
+            ReadbackOutcome::Differs { reply } => Err(TinySaError::SettingNotApplied {
+                command: command.to_string(),
+                query: readback.query(),
+                expected: readback.to_string(),
+                reply,
+            }
+            .into()),
+        }
+    }
+
+    fn read_back(&mut self, readback: Readback) -> Result<ReadbackOutcome> {
+        let query = readback.query();
+        let reply = self.shell.query(query, SETUP_COMMAND_TIMEOUT)?;
+        match readback.is_satisfied_by(&reply) {
+            Some(true) => Ok(ReadbackOutcome::Matches),
+            Some(false) => Ok(ReadbackOutcome::Differs { reply }),
+            None => Err(unexpected_reply(
+                query,
+                reply,
+                "the documented query reply format",
+            )),
+        }
     }
 
     fn execute(&mut self, command: &str) -> Result<()> {

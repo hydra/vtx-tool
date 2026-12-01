@@ -558,6 +558,36 @@ const FINDINGS: &[Finding] = &[
         claim: "help lists commands that are not documented on the wiki.",
         check: check_undocumented_commands,
     },
+    Finding {
+        id: "F34",
+        scope: Scope::AllModels,
+        claim: "The 'attenuate' query prints the usage line, then the attenuation in dB.",
+        check: check_attenuate_query,
+    },
+    Finding {
+        id: "F35",
+        scope: Scope::AllModels,
+        claim: "The 'rbw' query prints the usage line, then the realised RBW with an SI prefix and 'Hz'.",
+        check: check_rbw_query,
+    },
+    Finding {
+        id: "F36",
+        scope: Scope::AllModels,
+        claim: "The 'ext_gain' query prints the usage line, then the external gain with one decimal.",
+        check: check_ext_gain_query,
+    },
+    Finding {
+        id: "F37",
+        scope: Scope::AllModels,
+        claim: "The 'trace' query prints '{n}: {unit} {reflevel} {scale} ' for each visible trace.",
+        check: check_trace_query,
+    },
+    Finding {
+        id: "F38",
+        scope: Scope::UltraOnly,
+        claim: "'ultra', 'spur', 'lna' and 'trigger' have no query form; they reply with usage text only.",
+        check: check_settings_without_query,
+    },
 ];
 
 fn ends_with_prompt(received: &[u8]) -> bool {
@@ -1084,6 +1114,121 @@ fn check_remote_desktop_frame(shell: &mut Shell, _: &Device) -> Result<Verdict, 
             frame.height,
             escape(&frame.terminator)
         ),
+    ))
+}
+
+/// Parses the firmware's `%F` output: a number, an optional SI prefix, then `unit`.
+fn parse_si_value(text: &str, unit: &str) -> Option<f64> {
+    let number = text.trim().strip_suffix(unit)?;
+    let multipliers = [
+        ('k', 1e3),
+        ('M', 1e6),
+        ('G', 1e9),
+        ('m', 1e-3),
+        ('\u{1d}', 1e-6),
+        ('n', 1e-9),
+        ('p', 1e-12),
+    ];
+    let (digits, multiplier) = multipliers
+        .iter()
+        .find_map(|&(prefix, multiplier)| {
+            number
+                .strip_suffix(prefix)
+                .map(|digits| (digits, multiplier))
+        })
+        .unwrap_or((number, 1.0));
+    digits.parse::<f64>().ok().map(|value| value * multiplier)
+}
+
+/// Splits a `usage:` query reply into its usage line and the reported value line.
+fn usage_and_value(response: &Response) -> Option<(String, String)> {
+    match response.lines().as_slice() {
+        [usage, value] if usage.starts_with("usage:") => Some((usage.clone(), value.clone())),
+        _ => None,
+    }
+}
+
+fn check_query_reports_value(
+    shell: &mut Shell,
+    command: &str,
+    is_value: impl Fn(&str) -> bool,
+) -> Result<Verdict, ShellError> {
+    let response = shell.execute(command)?;
+    let is_confirmed = usage_and_value(&response).is_some_and(|(_, value)| is_value(&value));
+    Ok(verdict(
+        is_confirmed,
+        format!("command: '{command}', response: {}", quoted(&response.text())),
+    ))
+}
+
+fn check_attenuate_query(shell: &mut Shell, _: &Device) -> Result<Verdict, ShellError> {
+    check_query_reports_value(shell, "attenuate", |value| {
+        parse_si_value(value, "").is_some()
+    })
+}
+
+fn check_rbw_query(shell: &mut Shell, _: &Device) -> Result<Verdict, ShellError> {
+    check_query_reports_value(shell, "rbw", |value| {
+        parse_si_value(value, "Hz").is_some()
+    })
+}
+
+fn check_ext_gain_query(shell: &mut Shell, _: &Device) -> Result<Verdict, ShellError> {
+    check_query_reports_value(shell, "ext_gain", |value| {
+        let has_one_decimal = value
+            .split_once('.')
+            .is_some_and(|(_, decimals)| decimals.len() == 1);
+        has_one_decimal && value.parse::<f64>().is_ok()
+    })
+}
+
+fn is_trace_status_line(line: &str) -> bool {
+    const UNITS: &[&str] = &["dBm", "dBmV", "dBuV", "RAW", "V", "Vpp", "W", "dBV"];
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let [number, unit, reference_level, scale] = fields.as_slice() else {
+        return false;
+    };
+    let is_trace_number = number
+        .strip_suffix(':')
+        .and_then(|digits| digits.parse::<usize>().ok())
+        .is_some_and(|trace| (1..=4).contains(&trace));
+    is_trace_number
+        && UNITS.contains(unit)
+        && reference_level.parse::<f64>().is_ok()
+        && scale.parse::<f64>().is_ok()
+        && line.ends_with(' ')
+}
+
+fn check_trace_query(shell: &mut Shell, _: &Device) -> Result<Verdict, ShellError> {
+    let response = shell.execute("trace")?;
+    let lines = response.lines();
+    let evidence = format!("command: 'trace', response: {}", quoted(&response.text()));
+    if lines.is_empty() {
+        return Ok(Verdict::Skipped(format!("no trace is visible, {evidence}")));
+    }
+    Ok(verdict(
+        lines.iter().all(|line| is_trace_status_line(line)),
+        evidence,
+    ))
+}
+
+fn check_settings_without_query(shell: &mut Shell, _: &Device) -> Result<Verdict, ShellError> {
+    const USAGE_ONLY_REPLIES: &[(&str, &str)] = &[
+        ("ultra", "usage: ultra off|on|auto|start|harm {freq}\r\n"),
+        ("spur", "usage: spur off|on|auto\r\n"),
+        ("lna", "usage: lna off|on\r\n"),
+        ("trigger", "trigger {value}\r\ntrigger {auto|normal|single}\r\n"),
+    ];
+    let mut mismatches = Vec::new();
+    for &(command, expected) in USAGE_ONLY_REPLIES {
+        let text = shell.execute_text(command)?;
+        if text != expected {
+            mismatches.push(format!("command: '{command}', response: {}", quoted(&text)));
+        }
+    }
+    Ok(verdict(
+        mismatches.is_empty(),
+        format!("mismatches: {mismatches:?}"),
     ))
 }
 

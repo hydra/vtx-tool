@@ -73,6 +73,15 @@ skipped: 0, errors: 0`.
 | F31 | `capture` is 480×320×2 bytes on the Ultra |
 | F32 | Remote desktop frames end with `ch> `, not CRLF |
 | F33 | Commands listed by `help` that are not on the wiki |
+| F34 | `attenuate` query prints the usage line, then the attenuation in dB |
+| F35 | `rbw` query prints the usage line, then the realised RBW with an SI prefix and `Hz` |
+| F36 | `ext_gain` query prints the usage line, then the external gain with one decimal |
+| F37 | `trace` query prints one `{n}: {unit} {reflevel} {scale} ` line per visible trace |
+| F38 | `ultra`, `spur`, `lna` and `trigger` have no query form, their replies do not include the current setting |
+
+F34–F38 were added after the verification baseline, from firmware source review (`sa_cmd.c`,
+`main.c`, `chprintf.c` at `7378eb8`). Verified on the same device and firmware on 2026-12-01:
+`confirmed: 37, contradicted: 0, skipped: 1 (F13, not in multi-band mode), errors: 0`.
 
 Claims below that are **not** covered by the script were verified by source review only:
 `trigger` level units, `scanraw` frequency spacing and option bits, `hop` level not being
@@ -251,6 +260,65 @@ no error or warning.
   `ultra`, `lna`, `spur`, VBW, measurement mode and multi-band cannot be queried over USB; a
   `capture` of the screen is the only way to read them remotely.
 
+### State survives a USB replug
+
+The tinySA Ultra runs on its battery, so unplugging and replugging the USB cable does not reset
+it. A new connection finds whatever state the previous connection, the touch screen or the
+power-on preset left behind, including settings the client never sends. Several of these change
+the measured level without any error: trace averaging/max hold (`calc`), trigger mode, LNA, AGC,
+VBW, step delay mode, measurement mode, multi-band mode and trace subtract/freeze.
+
+Most setting commands print nothing on success, so an empty reply only proves the command was
+parsed, not that the setting took effect. Read settings back where a query exists (next
+section), and reset everything else to a known state on connect (the section after that).
+
+### Reading settings back
+
+Source: `sa_cmd.c` and `main.c` command handlers, number formatting in `chprintf.c` (`ftoaS`
+for `%F`, `ftoa` for `%f`). These queries have no side effects.
+
+| Query       | Reply (after the echo) | Notes |
+|-------------|------------------------|-------|
+| `attenuate` | `usage: attenuate 0..31\|auto\r\n  30\r\n` | `%4.2F`: left-padded to 4 characters (verified: `  30`), SI-prefixed, trailing zeros removed (`500m` for 0.5). Reports the value, not whether it is auto. |
+| `rbw`       | `usage: rbw 0.2..850\|auto\r\n850kHz\r\n` | `%.1FHz` of `actual_rbw_x10`: the RBW the radio realised, roughly 3 significant digits. |
+| `ext_gain`  | `usage: ext_gain -100.0..+100.0\r\n-30.0\r\n` | `%.1f`: always one decimal. |
+| `trace`     | `1: dBm 30.000000000 10.000000000 \r\n` | One line per **visible** trace: number, unit, reference level, scale. Unit and reference level are shared by all traces, so they cannot be read while no trace is visible. |
+| `sweep`, `frequencies` | see above | `frequencies` also exposes ULTRA being off (clamped to 900 MHz) and multi-band mode. |
+
+Settings that **cannot** be read back over USB: `ultra`, `spur`, `lna`, `agc`, `trigger`,
+`repeat`, VBW, measurement mode, multi-band mode. Their commands only print a usage line when
+sent without arguments (F38). `repeat` without arguments is **not** a query: it sets the
+repeat count to 1.
+
+`calc` is an exception not yet used by the driver: an invalid argument prints the usage line
+followed by the current calc mode of the trace (observed in F19: `calc quasip` →
+`usage: calc ...\r\nOFF\r\n`).
+
+### Resetting to a known state
+
+`reset_settings()` in `sa_core.c` resets almost every per-measurement setting: sweep range,
+attenuation (to auto), RBW (auto), VBW (auto), `repeat` (1), spur removal, LNA (off in low
+mode), AGC (auto), step delay mode (normal), trigger (auto), measurement mode (off), multi-band
+mode and bands, trace unit (dBm), reference level/scale (auto), and every trace's averaging
+(`calc`), freeze and subtract.
+
+It does **not** reset `ext_gain`, `ultra` (`config.ultra`), the correction and `leveloffset`
+tables, the IF, or the `lna2`/`agc` register overrides; those are configuration, or are only
+changed over USB.
+
+There is no shell command that calls it directly. The ways to reach it, and why only one is
+usable by client code:
+
+| Path | Calls `reset_settings()` | Usable |
+|------|--------------------------|--------|
+| `mode low input` | only when the current mode is not already low input (`set_mode`) | Use it first to make sure the mode is low input, which the menu path below resets *within* |
+| `menu 8 8 4` (MEASURE → MORE → CHANNEL POWER) | always, with the current mode | **Yes.** Follow with `menu 8 1` (MEASURE → OFF) to leave Channel Power mode; that also turns off trace 1 averaging and the LNA. Verified on the device (see "Saving and restoring measurement state"). |
+| `load 0` | only when slot 0 is empty | No, normally loads the startup preset instead |
+| PRESET → LOAD DEFAULTS / STORE → FACTORY DEFAULTS | always, with low mode | **No**: both then `caldata_save(0)`, overwriting the user's startup preset, and LOAD DEFAULTS also clears the backup |
+
+So the reset sequence is `mode low input`, `menu 8 8 4`, `menu 8 1`, after which `ultra on`,
+`ext_gain` and every other setting must be sent again.
+
 ### Commands present in firmware but not on the wiki (Ultra build)
 
 From the command table in `main.c` and the device's `help` output:
@@ -304,6 +372,11 @@ scanraw 5800M 5810M 4  (hex, after the echoed command line)
 - Do not rely on `scan` start/stop when the device may be in multi-band mode.
 - Treat any response containing `usage:`, `?\r\n`, `exceeds range`, `invalid`, `timeout`,
   `keypad active`, `usb disk mode active` or `firmware update active` as an error.
+- Check that the echoed line is the command that was sent. A prompt left over from an earlier,
+  timed-out command, or the `tinySA Shell` banner after a replug, otherwise pairs a reply with
+  the wrong command; with most setting commands replying with nothing, that goes unnoticed.
+- Reset to a known state on every connection and read back every setting that has a query (see
+  "State survives a USB replug").
 
 ## Command sequence for power level monitoring
 
