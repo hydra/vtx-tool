@@ -1086,11 +1086,16 @@ pub fn show(
 
     ui.separator();
 
-    let (automatic_mode, manual_mode, manual_dac_mv) = {
+    let (automatic_mode, manual_mode, manual_dac_mv, run_in_progress) = {
         let g = sweep.lock().unwrap();
         match g.as_ref() {
-            Some(e) => (e.is_automatic_mode(), e.is_manual_mode(), e.manual_dac_mv),
-            None => (false, false, 0),
+            Some(e) => (
+                e.is_automatic_mode(),
+                e.is_manual_mode(),
+                e.manual_dac_mv,
+                run_in_progress_reason(&e.state),
+            ),
+            None => (false, false, 0, None),
         }
     };
     let pa_boost_on = {
@@ -1111,6 +1116,7 @@ pub fn show(
         page.use_ntc = false;
     }
     let any_checked = page.checked.values().any(|&v| v);
+    let pa_table_loaded = !page.entries_edit.is_empty();
     let can_calibrate = {
         let (vtx_state, meter_state) = shared.port_states();
         conn_status::OverallState::from_ports(vtx_state, meter_state).is_ready()
@@ -1160,8 +1166,15 @@ pub fn show(
                                 let automatic_enabled = !automatic_mode
                                     && can_calibrate
                                     && (manual_mode || any_checked);
+                                let automatic_unavailable_reason = start_unavailable_reason(
+                                    run_in_progress.filter(|_| automatic_mode),
+                                    can_calibrate,
+                                    manual_mode || any_checked,
+                                    pa_table_loaded,
+                                );
                                 if ui
                                     .add_enabled(automatic_enabled, egui::Button::new("Automatic"))
+                                    .on_disabled_hover_text(automatic_unavailable_reason)
                                     .clicked()
                                 {
                                     if manual_mode {
@@ -1185,8 +1198,15 @@ pub fn show(
 
                                 let manual_enabled =
                                     !automatic_mode && !manual_mode && can_calibrate && any_checked;
+                                let manual_unavailable_reason = start_unavailable_reason(
+                                    run_in_progress,
+                                    can_calibrate,
+                                    any_checked,
+                                    pa_table_loaded,
+                                );
                                 if ui
                                     .add_enabled(manual_enabled, egui::Button::new("Manual"))
+                                    .on_disabled_hover_text(manual_unavailable_reason)
                                     .clicked()
                                 {
                                     let mut levels: Vec<u8> = page
@@ -1538,6 +1558,40 @@ pub fn show(
             page.show_erase_confirm_dialog = false;
             let _ = cmd_tx.send(Command::EraseCalibration);
         }
+    }
+}
+
+fn run_in_progress_reason(state: &calibration_engine::EngineState) -> Option<&'static str> {
+    use calibration_engine::EngineState;
+    match state {
+        EngineState::Idle => None,
+        EngineState::Automatic(_) => Some("An automatic calibration run is in progress."),
+        EngineState::Manual => Some("A manual calibration run is in progress."),
+        EngineState::AwaitingFreqConfirm { .. } => {
+            Some("The calibration run is waiting for the power meter frequency to be confirmed.")
+        }
+        EngineState::ConnectionLost { .. } => {
+            Some("The calibration run is paused until both devices are Ready again.")
+        }
+    }
+}
+
+fn start_unavailable_reason(
+    blocking_run: Option<&'static str>,
+    can_calibrate: bool,
+    has_levels_to_calibrate: bool,
+    pa_table_loaded: bool,
+) -> &'static str {
+    if let Some(reason) = blocking_run {
+        reason
+    } else if !can_calibrate {
+        conn_status::NOT_READY_TO_CALIBRATE_HINT
+    } else if !pa_table_loaded {
+        "The PA calibration table hasn't been read from the VTX yet -- Refresh it first."
+    } else if !has_levels_to_calibrate {
+        "Tick at least one power level to calibrate."
+    } else {
+        "Not available right now."
     }
 }
 
