@@ -445,7 +445,7 @@ enum PendingSend {
     CalibrationState,
     RequestVtxConfig,
     DacLow { level: u8, vbias_mv: u16 },
-    RestoreBoost { level: u8 },
+    RestoreBoost { level: u8, boost: BoostMode },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -677,7 +677,17 @@ impl SweepEngine {
         let resume_level = self.levels[self.level_idx];
         self.pending_sends.push_back(PendingSend::RestoreBoost {
             level: resume_level,
+            boost: self.boost_after_transition(ResumeMode::Automatic),
         });
+    }
+
+    // Automatic calibration needs the PA rail powered (the Auto byte leaves it off),
+    // whereas in manual mode the PA must stay however the user last set it.
+    fn boost_after_transition(&self, resume: ResumeMode) -> BoostMode {
+        match resume {
+            ResumeMode::Automatic => BoostMode::On,
+            ResumeMode::Manual => self.boost_mode,
+        }
     }
 
     fn begin_frequency(&mut self, freq_mhz: u16, resume: ResumeMode) {
@@ -854,10 +864,12 @@ impl SweepEngine {
         self.pending_sends
             .push_back(PendingSend::SafeState(pitmode_payload));
         let resume_level = self.levels[self.level_idx];
+        let restored_boost = self.boost_after_transition(resume);
         self.pending_sends.push_back(PendingSend::RestoreBoost {
             level: resume_level,
+            boost: restored_boost,
         });
-        debug!(target: "vtx", "[sweep] skip x{count}: safe transition queued (level={starting_level} vbias_mv={low_mv} boost=Off, then pitmode, then boost restored for level={resume_level}), resuming at level={resume_level} freq_idx={}",
+        debug!(target: "vtx", "[sweep] skip x{count}: safe transition queued (level={starting_level} vbias_mv={low_mv} boost=Off, then pitmode, then boost={restored_boost:?} for level={resume_level}), resuming at level={resume_level} freq_idx={}",
             self.freq_idx);
 
         if crossed_frequency {
@@ -994,16 +1006,16 @@ impl SweepEngine {
                     link.note_sent(MspCommandKind::Calibration);
                     debug!(target: "vtx", "[sweep] DAC parked low: level={level} vbias_mv={vbias_mv} boost=Off");
                 }
-                PendingSend::RestoreBoost { level } => {
+                PendingSend::RestoreBoost { level, boost } => {
                     let payload = msp::encode_pa_calibration_request(
                         level,
                         None,
                         self.session_active,
-                        BoostMode::On.wire_byte(),
+                        boost.wire_byte(),
                     );
                     link.send_v2(function::SET_PACALIBRATION, Some(&payload))?;
                     link.note_sent(MspCommandKind::Calibration);
-                    debug!(target: "vtx", "[sweep] boost restored: level={level} boost=On");
+                    debug!(target: "vtx", "[sweep] boost restored: level={level} boost={boost:?}");
                 }
             }
             return Ok(true);
@@ -2189,5 +2201,56 @@ mod tests {
         engine.auto_resume(1, 5800, 0, ConnectionLossReason::Meter);
 
         assert_eq!(engine.pending_meter_frequency, None);
+    }
+
+    fn restored_boosts(engine: &SweepEngine) -> Vec<BoostMode> {
+        engine
+            .pending_sends
+            .iter()
+            .filter_map(|send| match send {
+                PendingSend::RestoreBoost { boost, .. } => Some(*boost),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn engine_in_manual_mode() -> SweepEngine {
+        let mut engine = engine_with_tinysa_style_meter();
+        engine.start_manual(FrequencyCapability::FullyProgrammable {
+            min_mhz: 1,
+            max_mhz: 6000,
+        });
+        engine.pending_sends.clear();
+        engine
+    }
+
+    #[test]
+    fn skipping_in_manual_mode_keeps_the_pa_off() {
+        let mut engine = engine_in_manual_mode();
+
+        engine.skip_multiple(1);
+
+        assert_eq!(restored_boosts(&engine), vec![BoostMode::Off]);
+    }
+
+    #[test]
+    fn skipping_in_manual_mode_keeps_the_pa_on_when_the_user_enabled_it() {
+        let mut engine = engine_in_manual_mode();
+        engine.set_pa_boost(true);
+
+        engine.skip_multiple(1);
+
+        assert_eq!(restored_boosts(&engine), vec![BoostMode::On]);
+    }
+
+    #[test]
+    fn skipping_in_automatic_mode_powers_the_pa_back_on() {
+        let mut engine = engine_with_tinysa_style_meter();
+        engine.state = EngineState::Automatic(AutomaticStep::EnteringPoint);
+        engine.pending_sends.clear();
+
+        engine.skip_multiple(1);
+
+        assert_eq!(restored_boosts(&engine), vec![BoostMode::On]);
     }
 }
