@@ -1509,12 +1509,12 @@ impl SweepEngine {
         let up = power_up_step(self.sign_inverted);
         let (bound_lo, bound_hi) = self.effective_bounds(level);
 
-        debug!(target: "vtx", "[sweep] ScanDetector level={level} freq={freq_mhz}MHz vbias_mv={} avg={avg_mw:.4}mW target={target_mw}mW detector={}", reading.vref_mv, reading.detector_mv);
+        debug!(target: "vtx", "[sweep] ScanDetector level={level} freq={freq_mhz}MHz vbias_mv={} avg={avg_mw:.4}mW target={target_mw}mW detector={}", reading.vbias_mv, reading.detector_mv);
 
         match st.phase {
             ScanDetectorPhase::Backoff => {
                 if avg_mw < target_mw {
-                    debug!(target: "vtx", "[sweep] ScanDetector level={level}: backoff crossed below target at vbias_mv={}, entering bracket search", reading.vref_mv);
+                    debug!(target: "vtx", "[sweep] ScanDetector level={level}: backoff crossed below target at vbias_mv={}, entering bracket search", reading.vbias_mv);
                     st.phase = ScanDetectorPhase::Bracket;
                     st.wait = None;
                     st.last_reading = None;
@@ -1549,7 +1549,7 @@ impl SweepEngine {
                     st.above = Some(point);
                 }
                 debug!(target: "vtx", "[sweep] ScanDetector level={level}: bracket point vbias_mv={} avg={avg_mw:.4}mW detector={} ({} target)",
-                    reading.vref_mv, reading.detector_mv,
+                    reading.vbias_mv, reading.detector_mv,
                     if avg_mw < target_mw { "below" } else { "at/above" });
 
                 if let (Some(below), Some(above)) = (st.below, st.above) {

@@ -1,3 +1,5 @@
+mod history_plots;
+
 use crate::app::{grid_label, LEFT_COLUMN_MIN_WIDTH};
 use crate::calibration_engine::{self, CellStatus, LevelStatus, DAC_MAX_MV, DAC_MIN_MV};
 use crate::conn_status;
@@ -6,11 +8,12 @@ use crate::power_meter::{nearest_band, FrequencyCapability};
 use crate::settings::AppSettings;
 use crate::state::SharedHandles;
 use crate::theme;
-use crate::worker::{Command, LevelOverride, SharedSweep, HISTORY_WINDOW_SECS};
+use crate::worker::{Command, LevelOverride, SharedSweep};
 use eframe::egui;
 use egui::SliderClamping;
-use egui_plot::{AxisHints, HPlacement, Legend, Line, Plot, PlotPoints};
 use egui_table::AutoSizeMode;
+use history_plots::HistoryPlotsState;
+pub use history_plots::PowerPlotScale;
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -52,10 +55,12 @@ pub struct CalibrationPageState {
     // reports ntc_raw==0, meaning no NTC is fitted, so warm-up has nothing
     // to read from that probe. See the "Use NTC" checkbox in show().
     pub use_ntc: bool,
+    // Persisted (see AppSettings::power_plot_scale), wired in by app.rs.
+    pub power_plot_scale: PowerPlotScale,
     pub checked: HashMap<u8, bool>,
     show_confirm_dialog: bool,
     show_erase_confirm_dialog: bool,
-    plot_reset_requested: bool,
+    history_plots: HistoryPlotsState,
     pending_skip_count: u32,
     skip_debounce_until: Option<Instant>,
     // The layout last used to populate power_level_count_edit/frequencies_edit
@@ -94,10 +99,11 @@ impl Default for CalibrationPageState {
             tolerance_pct: 10.0,
             warm_up_max_secs: calibration_engine::WARM_UP_MAX_DURATION_DEFAULT_SECS,
             use_ntc: true,
+            power_plot_scale: PowerPlotScale::default(),
             checked: HashMap::new(),
             show_confirm_dialog: false,
             show_erase_confirm_dialog: false,
-            plot_reset_requested: false,
+            history_plots: HistoryPlotsState::default(),
             pending_skip_count: 0,
             skip_debounce_until: None,
             last_synced_layout: None,
@@ -504,20 +510,6 @@ fn status_text(status: Option<&LevelStatus>) -> String {
     }
 }
 
-fn min_max_or(points: &[[f64; 2]], default_lo: f64, default_hi: f64) -> (f64, f64) {
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for &[_, y] in points {
-        lo = lo.min(y);
-        hi = hi.max(y);
-    }
-    if lo < hi {
-        (lo, hi)
-    } else {
-        (default_lo, default_hi)
-    }
-}
-
 pub fn show(
     ui: &mut egui::Ui,
     shared: &SharedHandles,
@@ -529,100 +521,17 @@ pub fn show(
 
     ui.separator();
 
-    {
-        let (last_dbm, power_history) = {
-            let meter = shared.meter.lock().unwrap();
-            (meter.last_dbm, meter.power_history.clone())
-        };
-        let (pa_temp_history, mcu_temp_history) = {
-            let vtx = shared.vtx.lock().unwrap();
-            (vtx.pa_temp_history.clone(), vtx.mcu_temp_history.clone())
-        };
+    let last_dbm = shared.meter.lock().unwrap().last_dbm;
+    ui.label(match last_dbm {
+        Some(dbm) => format!(
+            "Power meter: {:.2} dBm  ({})",
+            dbm,
+            format_power(10f32.powf(dbm / 10.0))
+        ),
+        None => "Power meter: (no reading yet)".to_string(),
+    });
 
-        ui.label(match last_dbm {
-            Some(dbm) => format!(
-                "Power meter: {:.2} dBm  ({})",
-                dbm,
-                format_power(10f32.powf(dbm / 10.0))
-            ),
-            None => "Power meter: (no reading yet)".to_string(),
-        });
-
-        let power_points: Vec<[f64; 2]> = power_history
-            .iter()
-            .map(|&(t, mw)| [t, mw as f64])
-            .collect();
-        let temp_points_raw: Vec<[f64; 2]> = pa_temp_history
-            .iter()
-            .map(|&(t, c)| [t, c as f64])
-            .collect();
-        let mcu_temp_points_raw: Vec<[f64; 2]> = mcu_temp_history
-            .iter()
-            .map(|&(t, c)| [t, c as f64])
-            .collect();
-        let latest_t = power_history
-            .back()
-            .map(|&(t, _)| t)
-            .unwrap_or(0.0)
-            .max(pa_temp_history.back().map(|&(t, _)| t).unwrap_or(0.0))
-            .max(mcu_temp_history.back().map(|&(t, _)| t).unwrap_or(0.0));
-
-        let (power_lo, power_hi) = min_max_or(&power_points, 0.0, 1.0);
-        let combined_temp_points: Vec<[f64; 2]> = temp_points_raw
-            .iter()
-            .chain(mcu_temp_points_raw.iter())
-            .copied()
-            .collect();
-        let (temp_lo, temp_hi) = min_max_or(&combined_temp_points, 0.0, 1.0);
-        let temp_to_power =
-            move |t: f64| power_lo + (t - temp_lo) / (temp_hi - temp_lo) * (power_hi - power_lo);
-        let power_to_temp =
-            move |p: f64| temp_lo + (p - power_lo) / (power_hi - power_lo) * (temp_hi - temp_lo);
-        let temp_points_scaled: PlotPoints = temp_points_raw
-            .iter()
-            .map(|&[t, c]| [t, temp_to_power(c)])
-            .collect();
-        let mcu_temp_points_scaled: PlotPoints = mcu_temp_points_raw
-            .iter()
-            .map(|&[t, c]| [t, temp_to_power(c)])
-            .collect();
-        let power_points: PlotPoints = power_points.into();
-
-        let left_axis = AxisHints::new_y().label("mW").placement(HPlacement::Left);
-        let right_axis = AxisHints::new_y()
-            .label("°C")
-            .placement(HPlacement::Right)
-            .formatter(move |mark, _range| format!("{:.1}", power_to_temp(mark.value)));
-
-        let mut plot = Plot::new("power_history_plot")
-            .height(180.0)
-            .include_x(latest_t - HISTORY_WINDOW_SECS)
-            .include_x(latest_t)
-            .x_axis_label("seconds")
-            .custom_y_axes(vec![left_axis, right_axis])
-            .legend(Legend::default().position(egui_plot::Corner::LeftBottom));
-        if page.plot_reset_requested {
-            plot = plot.reset();
-            page.plot_reset_requested = false;
-        }
-        let palette = theme::palette(ui);
-        let plot_response = plot.show(ui, |plot_ui| {
-            plot_ui.line(Line::new("Power (mW)", power_points));
-            if !temp_points_raw.is_empty() {
-                plot_ui.line(Line::new("PA temp (°C)", temp_points_scaled).color(palette.temp_pa));
-            }
-            if !mcu_temp_points_raw.is_empty() {
-                plot_ui.line(
-                    Line::new("MCU temp (°C)", mcu_temp_points_scaled).color(palette.temp_mcu),
-                );
-            }
-        });
-        plot_response.response.context_menu(|ui| {
-            if ui.button("Reset").clicked() {
-                page.plot_reset_requested = true;
-            }
-        });
-    }
+    history_plots::show(ui, shared, &mut page.history_plots, page.power_plot_scale);
 
     ui.horizontal(|ui| {
         ui.label("Update frequency:");
@@ -647,6 +556,21 @@ pub fn show(
                 }
             });
         shared.meter.lock().unwrap().update_hz = hz;
+
+        ui.separator();
+        ui.label("Power graph:");
+        let previous_scale = page.power_plot_scale;
+        egui::ComboBox::from_id_salt("power_plot_scale")
+            .selected_text(page.power_plot_scale.label())
+            .show_ui(ui, |ui| {
+                for scale in PowerPlotScale::ALL {
+                    ui.selectable_value(&mut page.power_plot_scale, scale, scale.label());
+                }
+            });
+        if page.power_plot_scale != previous_scale {
+            let scale = page.power_plot_scale;
+            AppSettings::update(|settings| settings.power_plot_scale = scale);
+        }
 
         ui.separator();
         ui.label("External attenuation:")

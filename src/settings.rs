@@ -1,4 +1,5 @@
 use crate::calibration_engine;
+use crate::pages::calibration::PowerPlotScale;
 use crate::power_meter::PowerMeterKind;
 use crate::theme::ThemeChoice;
 use anyhow::Result;
@@ -31,6 +32,8 @@ pub struct AppSettings {
     pub warm_up_max_secs: u32,
     #[serde(default)]
     pub theme: ThemeChoice,
+    #[serde(default)]
+    pub power_plot_scale: PowerPlotScale,
 }
 
 impl Default for AppSettings {
@@ -43,6 +46,7 @@ impl Default for AppSettings {
             vtx_table_path: String::new(),
             warm_up_max_secs: default_warm_up_max_secs(),
             theme: ThemeChoice::default(),
+            power_plot_scale: PowerPlotScale::default(),
         }
     }
 }

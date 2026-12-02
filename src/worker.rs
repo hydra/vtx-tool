@@ -752,6 +752,9 @@ pub fn spawn(
                     let mut vtx_state = shared.vtx.lock().unwrap();
                     trim_stale_history(&mut vtx_state.pa_temp_history, now);
                     trim_stale_history(&mut vtx_state.mcu_temp_history, now);
+                    trim_stale_history(&mut vtx_state.vbias_mv_history, now);
+                    trim_stale_history(&mut vtx_state.detector_mv_history, now);
+                    trim_stale_history(&mut vtx_state.pa_enabled_history, now);
                 }
                 ctx.request_repaint();
             }
@@ -897,7 +900,7 @@ pub fn spawn(
                                     boost_on: reading.boost_on,
                                     rtc6705_level: reading.rtc6705_level,
                                     frequency_mhz: reading.frequency_mhz,
-                                    vbias_mv: reading.vref_mv,
+                                    vbias_mv: reading.vbias_mv,
                                     detector_mv: reading.detector_mv,
                                     pid_active: reading.pid_active,
                                     session_active: reading.session_active,
@@ -906,13 +909,23 @@ pub fn spawn(
                                     pa_temp_c: reading.pa_temp_c,
                                 };
                                 vtx_state.status = Some(status.clone());
+                                let elapsed = start.elapsed().as_secs_f64();
                                 if let Some(temp_c) = reading.pa_temp_c {
-                                    let elapsed = start.elapsed().as_secs_f64();
                                     vtx_state.pa_temp_history.push_back((elapsed, temp_c));
                                 }
                                 if let Some(mcu_temp_c) = reading.mcu_temp_c {
-                                    let elapsed = start.elapsed().as_secs_f64();
                                     vtx_state.mcu_temp_history.push_back((elapsed, mcu_temp_c));
+                                }
+                                vtx_state
+                                    .vbias_mv_history
+                                    .push_back((elapsed, reading.vbias_mv));
+                                vtx_state
+                                    .detector_mv_history
+                                    .push_back((elapsed, reading.detector_mv));
+                                if let Some(pa_enabled) = reading.boost_on {
+                                    vtx_state
+                                        .pa_enabled_history
+                                        .push_back((elapsed, pa_enabled));
                                 }
                                 drop(vtx_state);
                                 let osd_debug_overlay_enabled =
@@ -924,7 +937,7 @@ pub fn spawn(
                                 }
                                 debug!(target: "vtx", "status: level={} power_mw={:?} boost_on={:?} rtc6705_level={:?} freq_mhz={:?} vbias_mv={} detector_mv={} pid_active={:?} session_active={:?} mcu_temp_c={:?} ntc_raw={:?} pa_temp_c={:?}",
                                     reading.power_level, power_mw, reading.boost_on, reading.rtc6705_level,
-                                    reading.frequency_mhz, reading.vref_mv, reading.detector_mv,
+                                    reading.frequency_mhz, reading.vbias_mv, reading.detector_mv,
                                     reading.pid_active, reading.session_active, reading.mcu_temp_c, reading.ntc_raw, reading.pa_temp_c);
                                 pa_calibration_reading = Some(reading);
                             }
@@ -1390,7 +1403,7 @@ fn format_time_hms() -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
-fn trim_stale_history(history: &mut VecDeque<(f64, f32)>, now: f64) {
+fn trim_stale_history<T>(history: &mut VecDeque<(f64, T)>, now: f64) {
     while let Some(&(t, _)) = history.front() {
         if now - t > HISTORY_WINDOW_SECS {
             history.pop_front();

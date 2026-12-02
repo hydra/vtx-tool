@@ -27,7 +27,7 @@ pub mod function {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PaCalibrationReading {
     pub power_level: u8,
-    pub vref_mv: u16,
+    pub vbias_mv: u16,
     pub detector_mv: u16,
     pub boost_on: Option<bool>,
     pub rtc6705_level: Option<u8>,
@@ -73,7 +73,7 @@ pub fn decode_pa_calibration_reading(payload: &[u8]) -> Result<PaCalibrationRead
     };
     Ok(PaCalibrationReading {
         power_level: payload[0],
-        vref_mv: (payload[1] as u16) | ((payload[2] as u16) << 8),
+        vbias_mv: (payload[1] as u16) | ((payload[2] as u16) << 8),
         detector_mv: (payload[3] as u16) | ((payload[4] as u16) << 8),
         boost_on,
         rtc6705_level,

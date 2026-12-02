@@ -28,6 +28,10 @@ pub struct Palette {
     pub temp_pa: Color32,
     pub temp_mcu: Color32,
 
+    pub voltage_vbias: Color32,
+    pub voltage_vdet: Color32,
+    pub voltage_vref: Color32,
+
     pub cal_calibrated: Color32,
     pub cal_current: Color32,
     pub cal_limit_hit: Color32,
@@ -48,6 +52,10 @@ const DARK: Palette = Palette {
     temp_pa: Color32::from_rgb(230, 210, 60),
     temp_mcu: Color32::from_rgb(230, 140, 60),
 
+    voltage_vbias: Color32::from_rgb(80, 180, 230),
+    voltage_vdet: Color32::from_rgb(220, 110, 210),
+    voltage_vref: Color32::from_rgb(110, 200, 110),
+
     cal_calibrated: Color32::from_rgb(45, 85, 55),
     cal_current: Color32::from_rgb(45, 70, 100),
     cal_limit_hit: Color32::from_rgb(100, 45, 45),
@@ -67,6 +75,10 @@ const LIGHT: Palette = Palette {
 
     temp_pa: Color32::from_rgb(211, 217, 0),
     temp_mcu: Color32::from_rgb(180, 90, 20),
+
+    voltage_vbias: Color32::from_rgb(20, 110, 170),
+    voltage_vdet: Color32::from_rgb(170, 40, 150),
+    voltage_vref: Color32::from_rgb(40, 140, 60),
 
     cal_calibrated: Color32::from_rgb(198, 235, 205),
     cal_current: Color32::from_rgb(200, 220, 245),

@@ -130,6 +130,7 @@ impl App {
     ) -> Self {
         let mut calibration_page = CalibrationPageState::default();
         calibration_page.warm_up_max_secs = initial_settings.warm_up_max_secs;
+        calibration_page.power_plot_scale = initial_settings.power_plot_scale;
         Self {
             shared,
             vtx_table,

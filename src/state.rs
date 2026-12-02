@@ -63,6 +63,9 @@ pub struct VtxState {
     pub power_table_layout: Option<msp::PowerTableLayout>,
     pub pa_temp_history: VecDeque<(f64, f32)>,
     pub mcu_temp_history: VecDeque<(f64, f32)>,
+    pub vbias_mv_history: VecDeque<(f64, u16)>,
+    pub detector_mv_history: VecDeque<(f64, u16)>,
+    pub pa_enabled_history: VecDeque<(f64, bool)>,
 }
 
 impl Default for VtxState {
@@ -77,6 +80,9 @@ impl Default for VtxState {
             power_table_layout: None,
             pa_temp_history: VecDeque::new(),
             mcu_temp_history: VecDeque::new(),
+            vbias_mv_history: VecDeque::new(),
+            detector_mv_history: VecDeque::new(),
+            pa_enabled_history: VecDeque::new(),
         }
     }
 }
