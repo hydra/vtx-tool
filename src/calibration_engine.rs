@@ -116,6 +116,11 @@ impl SampleWait {
     }
 }
 
+// The firmware's MSP_SET_PACALIBRATION treats a vbias of 0mV as "leave the DAC
+// unchanged", so 0mV can never be written; 1mV is the lowest settable value.
+pub const DAC_MIN_MV: i32 = 1;
+pub const DAC_MAX_MV: i32 = 3300;
+
 const COARSE_RAMP_START_MARGIN_MV: i32 = 0;
 const COARSE_RAMP_STEP_MV: i32 = 25;
 const PA_FAILURE_WINDOW_SECS: f64 = 3.0;
@@ -505,7 +510,7 @@ impl SweepEngine {
             hard_limits: HashMap::new(),
             pending_sends: VecDeque::new(),
             unresponsive_since: None,
-            manual_dac_mv: 0,
+            manual_dac_mv: DAC_MIN_MV,
             manual_send_pending: false,
             session_active: false,
             boost_mode: BoostMode::Auto,
@@ -581,7 +586,7 @@ impl SweepEngine {
     }
 
     pub fn set_manual_dac(&mut self, mv: i32) {
-        self.manual_dac_mv = mv.clamp(0, 3300);
+        self.manual_dac_mv = mv.clamp(DAC_MIN_MV, DAC_MAX_MV);
         self.manual_send_pending = true;
     }
 
@@ -596,7 +601,7 @@ impl SweepEngine {
         self.pending_result = Some(SweepResult {
             level,
             freq_idx: self.freq_idx,
-            vbias_mv: Some(self.manual_dac_mv.clamp(0, 3300) as u16),
+            vbias_mv: Some(self.manual_dac_mv.clamp(DAC_MIN_MV, DAC_MAX_MV) as u16),
             detector_mv: Some(detector_mv),
             success: true,
             pa_failure: false,
@@ -1708,7 +1713,7 @@ impl SweepEngine {
 
     fn effective_bounds(&self, level: u8) -> (i32, i32) {
         let up = power_up_step(self.sign_inverted);
-        let (mut lo, mut hi) = (0i32, 3300i32);
+        let (mut lo, mut hi) = (DAC_MIN_MV, DAC_MAX_MV);
         if let Some(&limit) = self.hard_limits.get(&level) {
             if up > 0 {
                 hi = hi.min(limit);
@@ -1742,7 +1747,8 @@ impl SweepEngine {
             ConnectionLossReason::Vtx | ConnectionLossReason::Both
         ) {
             let up = power_up_step(self.sign_inverted);
-            let safe_vbias_mv = (vbias_mv_at_loss - up * HEARTBEAT_BACKOFF_MV).clamp(0, 3300);
+            let safe_vbias_mv =
+                (vbias_mv_at_loss - up * HEARTBEAT_BACKOFF_MV).clamp(DAC_MIN_MV, DAC_MAX_MV);
             self.hard_limits.insert(level, safe_vbias_mv);
             debug!(target: "vtx", "[sweep] hard limit set to {safe_vbias_mv}mV (backed off {HEARTBEAT_BACKOFF_MV}mV from trip point {vbias_mv_at_loss}mV)");
             match resume {
@@ -1920,7 +1926,7 @@ impl SweepEngine {
             return Ok(false);
         }
         let level = self.levels[self.level_idx];
-        let vbias_mv = self.manual_dac_mv.clamp(0, 3300) as u16;
+        let vbias_mv = self.manual_dac_mv.clamp(DAC_MIN_MV, DAC_MAX_MV) as u16;
         let payload = msp::encode_pa_calibration_request(
             level,
             Some(vbias_mv),
@@ -1994,7 +2000,7 @@ impl SweepEngine {
         self.pending_result = Some(SweepResult {
             level,
             freq_idx: self.freq_idx,
-            vbias_mv: Some(vbias_mv.clamp(0, 3300) as u16),
+            vbias_mv: Some(vbias_mv.clamp(DAC_MIN_MV, DAC_MAX_MV) as u16),
             detector_mv: None,
             success,
             pa_failure,

@@ -1,5 +1,5 @@
 use crate::app::{grid_label, LEFT_COLUMN_MIN_WIDTH};
-use crate::calibration_engine::{self, CellStatus, LevelStatus};
+use crate::calibration_engine::{self, CellStatus, LevelStatus, DAC_MAX_MV, DAC_MIN_MV};
 use crate::conn_status;
 use crate::msp;
 use crate::power_meter::{nearest_band, FrequencyCapability};
@@ -1283,7 +1283,7 @@ pub fn show(
                                     ui.spacing_mut().slider_width = dac_slider_width;
                                     ui.add_enabled(
                                         manual_mode,
-                                        egui::Slider::new(&mut current_mv, 0..=3300)
+                                        egui::Slider::new(&mut current_mv, DAC_MIN_MV..=DAC_MAX_MV)
                                             .clamping(SliderClamping::Never)
                                             .drag_value_speed(0.1)
                                             .step_by(1.0),
