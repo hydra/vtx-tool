@@ -1,8 +1,12 @@
+use super::format_power;
 use crate::state::SharedHandles;
 use crate::theme;
 use crate::worker::HISTORY_WINDOW_SECS;
 use eframe::egui;
-use egui_plot::{log_grid_spacer, Corner, GridInput, GridMark, Legend, Line, Plot, PlotPoints};
+use egui::{Color32, RichText};
+use egui_plot::{
+    log_grid_spacer, Corner, GridInput, GridMark, Legend, Line, Plot, PlotPoints, PlotResponse,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
@@ -26,6 +30,8 @@ const LOG_PAPER_MINOR_STEP_DB: f64 = 1.0;
 // decade spacing from egui_plot is used instead of enumerating them.
 const MAX_LOG_PAPER_DECADES: f64 = 30.0;
 const MIN_LOG_PAPER_MARKS: usize = 2;
+
+const MISSING_VALUE: &str = "\u{2014}";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PowerPlotScale {
@@ -123,6 +129,13 @@ pub fn show(
                 power_points(&history.power_mw, power_scale),
             ));
         });
+        show_values_tooltip(&response, |t| {
+            vec![HoverValue {
+                name: "Power",
+                color: None,
+                value: sample_at(&history.power_mw, t).map(format_power_with_dbm),
+            }]
+        });
         offer_reset(&response.response, state);
 
         plot_divider(ui, &mut state.width_fractions, 0, plots_width);
@@ -138,6 +151,20 @@ pub fn show(
             plot_ui
                 .line(Line::new("PA (NTC)", f32_points(&history.pa_temp_c)).color(palette.temp_pa));
             plot_ui.line(Line::new("MCU", f32_points(&history.mcu_temp_c)).color(palette.temp_mcu));
+        });
+        show_values_tooltip(&response, |t| {
+            vec![
+                HoverValue {
+                    name: "PA (NTC)",
+                    color: Some(palette.temp_pa),
+                    value: sample_at(&history.pa_temp_c, t).map(format_celsius),
+                },
+                HoverValue {
+                    name: "MCU",
+                    color: Some(palette.temp_mcu),
+                    value: sample_at(&history.mcu_temp_c, t).map(format_celsius),
+                },
+            ]
         });
         offer_reset(&response.response, state);
 
@@ -164,6 +191,25 @@ pub fn show(
                     .color(palette.voltage_vref),
             );
         });
+        show_values_tooltip(&response, |t| {
+            vec![
+                HoverValue {
+                    name: "Vbias (DAC)",
+                    color: Some(palette.voltage_vbias),
+                    value: sample_at(&history.vbias_mv, t).map(format_millivolts),
+                },
+                HoverValue {
+                    name: "Vdet",
+                    color: Some(palette.voltage_vdet),
+                    value: sample_at(&history.detector_mv, t).map(format_millivolts),
+                },
+                HoverValue {
+                    name: "Vref (PA enable)",
+                    color: Some(palette.voltage_vref),
+                    value: sample_at(&history.pa_enabled, t).map(format_pa_enable),
+                },
+            ]
+        });
         offer_reset(&response.response, state);
     });
 }
@@ -177,6 +223,9 @@ fn time_linked<'a>(plot: Plot<'a>, latest_t: f64, reset: bool, width: f32) -> Pl
         .x_axis_label("seconds")
         .link_axis(LINK_GROUP, [true, false])
         .link_cursor(LINK_GROUP, [true, false])
+        // Keeps the crosshair but drops its single-point label, since the
+        // tooltip lists every series at the hovered time instead.
+        .label_formatter(|_| None)
         .legend(Legend::default().position(Corner::LeftBottom));
     if reset {
         plot.reset()
@@ -214,12 +263,87 @@ fn offer_reset(response: &egui::Response, state: &mut HistoryPlotsState) {
     });
 }
 
+struct HoverValue {
+    name: &'static str,
+    color: Option<Color32>,
+    value: Option<String>,
+}
+
+fn show_values_tooltip(
+    response: &PlotResponse<()>,
+    values_at: impl FnOnce(f64) -> Vec<HoverValue>,
+) {
+    let Some(pointer) = response.response.hover_pos() else {
+        return;
+    };
+    let t = response.transform.value_from_position(pointer).x;
+    let values = values_at(t);
+    response.response.clone().on_hover_ui_at_pointer(|ui| {
+        egui::Grid::new("history_plot_values")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Time");
+                ui.label(format!("{t:.2} s"));
+                ui.end_row();
+                for value in values {
+                    let name = RichText::new(value.name);
+                    ui.label(match value.color {
+                        Some(color) => name.color(color),
+                        None => name,
+                    });
+                    ui.label(value.value.as_deref().unwrap_or(MISSING_VALUE));
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+/// The most recent sample taken at or before `t`, i.e. the value the device
+/// was last known to have at that time.
+fn sample_at<T: Copy>(history: &VecDeque<(f64, T)>, t: f64) -> Option<T> {
+    let &(last_t, _) = history.back()?;
+    if t > last_t {
+        return None;
+    }
+    let taken_by_t = history.partition_point(|&(sample_t, _)| sample_t <= t);
+    let index = taken_by_t.checked_sub(1)?;
+    history.get(index).map(|&(_, value)| value)
+}
+
+fn format_power_with_dbm(mw: f32) -> String {
+    if mw > 0.0 {
+        format!("{} ({:.2} dBm)", format_power(mw), milliwatts_to_dbm(mw))
+    } else {
+        format_power(mw)
+    }
+}
+
+fn format_celsius(celsius: f32) -> String {
+    format!("{celsius:.1} \u{b0}C")
+}
+
+fn format_millivolts(mv: u16) -> String {
+    format!("{:.3} V", mv as f64 / MILLIVOLTS_PER_VOLT)
+}
+
+fn format_pa_enable(enabled: bool) -> String {
+    if enabled {
+        format!("{SUPPLY_RAIL_VOLTS:.2} V (on)")
+    } else {
+        "0 V (off)".to_string()
+    }
+}
+
+fn milliwatts_to_dbm(mw: f32) -> f64 {
+    DB_PER_DECADE * (mw as f64).log10()
+}
+
 fn power_points(history: &VecDeque<(f64, f32)>, scale: PowerPlotScale) -> PlotPoints<'static> {
     match scale {
         PowerPlotScale::Dbm => history
             .iter()
             .filter(|&&(_, mw)| mw > 0.0)
-            .map(|&(t, mw)| [t, DB_PER_DECADE * (mw as f64).log10()])
+            .map(|&(t, mw)| [t, milliwatts_to_dbm(mw)])
             .collect(),
         PowerPlotScale::Milliwatts => f32_points(history),
     }
@@ -390,6 +514,16 @@ mod tests {
         move_divider(&mut fractions, 1, 1.0, 0.1);
         assert!((fractions[2] - 0.1).abs() < 1e-6);
         assert!((fractions.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sample_at_holds_the_latest_value_taken_by_that_time() {
+        let history: VecDeque<(f64, u16)> = [(1.0, 10), (2.0, 20), (3.0, 30)].into();
+        assert_eq!(sample_at(&history, 0.5), None);
+        assert_eq!(sample_at(&history, 1.0), Some(10));
+        assert_eq!(sample_at(&history, 2.9), Some(20));
+        assert_eq!(sample_at(&history, 3.0), Some(30));
+        assert_eq!(sample_at(&history, 3.1), None);
     }
 
     #[test]
