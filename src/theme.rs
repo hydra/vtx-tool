@@ -28,6 +28,9 @@ pub struct Palette {
     pub temp_pa: Color32,
     pub temp_mcu: Color32,
 
+    pub thermal_limit_active: Color32,
+    pub thermal_limit_target: Color32,
+
     pub voltage_vbias: Color32,
     pub voltage_vdet: Color32,
     pub voltage_vref: Color32,
@@ -52,6 +55,9 @@ const DARK: Palette = Palette {
     temp_pa: Color32::from_rgb(230, 210, 60),
     temp_mcu: Color32::from_rgb(230, 140, 60),
 
+    thermal_limit_active: Color32::from_rgb(220, 80, 80),
+    thermal_limit_target: Color32::from_rgb(160, 160, 160),
+
     voltage_vbias: Color32::from_rgb(80, 180, 230),
     voltage_vdet: Color32::from_rgb(220, 110, 210),
     voltage_vref: Color32::from_rgb(110, 200, 110),
@@ -75,6 +81,9 @@ const LIGHT: Palette = Palette {
 
     temp_pa: Color32::from_rgb(211, 217, 0),
     temp_mcu: Color32::from_rgb(180, 90, 20),
+
+    thermal_limit_active: Color32::from_rgb(190, 30, 30),
+    thermal_limit_target: Color32::from_rgb(100, 100, 100),
 
     voltage_vbias: Color32::from_rgb(20, 110, 170),
     voltage_vdet: Color32::from_rgb(170, 40, 150),

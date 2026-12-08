@@ -20,6 +20,8 @@ pub mod function {
     pub const SET_PACALIBRATION: u16 = 0x4803;
     pub const VTX_POWER_TABLE_LAYOUT: u16 = 0x4804;
     pub const SET_VTX_POWER_TABLE_LAYOUT: u16 = 0x4805;
+    pub const PA_THERMAL_STATUS: u16 = 0x4806;
+    pub const SET_PA_THERMAL_CONFIG: u16 = 0x4807;
     pub const DISPLAYPORT: u16 = 182;
     pub const SET_OSD_CANVAS: u16 = 188;
 }
@@ -221,6 +223,114 @@ pub fn encode_set_power_table_layout(power_level_count: u8, frequencies_mhz: &[u
         p.push((f >> 8) as u8);
     }
     p
+}
+
+/// A temperature in tenths of a degree Celsius, the firmware's wire format
+/// for every temperature it reports or accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DeciCelsius(pub i16);
+
+impl DeciCelsius {
+    const PER_DEGREE: f32 = 10.0;
+    pub const MIN: Self = Self(i16::MIN);
+    pub const MAX: Self = Self(i16::MAX);
+
+    pub fn from_celsius(celsius: f32) -> Self {
+        let deci = (celsius * Self::PER_DEGREE).round();
+        Self(deci.clamp(i16::MIN as f32, i16::MAX as f32) as i16)
+    }
+
+    pub fn celsius(self) -> f32 {
+        self.0 as f32 / Self::PER_DEGREE
+    }
+
+    fn from_le_bytes(lo: u8, hi: u8) -> Self {
+        Self(i16::from_le_bytes([lo, hi]))
+    }
+}
+
+impl std::fmt::Display for DeciCelsius {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:.1} \u{b0}C", self.celsius())
+    }
+}
+
+/// OpenPixelOSD's `rf_pa_thermal_state_t`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermalThrottleState {
+    Idle,
+    Throttling,
+    Holding,
+    Releasing,
+    AtFloor,
+    Unknown(u8),
+}
+
+impl From<u8> for ThermalThrottleState {
+    fn from(value: u8) -> Self {
+        match value {
+            0 => Self::Idle,
+            1 => Self::Throttling,
+            2 => Self::Holding,
+            3 => Self::Releasing,
+            4 => Self::AtFloor,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// OpenPixelOSD's `rf_pa_temp_source_t`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermalSource {
+    NotYetSampled,
+    PaNtc,
+    Mcu,
+    Unknown(u8),
+}
+
+impl From<u8> for ThermalSource {
+    fn from(value: u8) -> Self {
+        match value {
+            0 => Self::NotYetSampled,
+            1 => Self::PaNtc,
+            2 => Self::Mcu,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// MSP_PA_THERMAL_STATUS reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaThermalStatus {
+    pub state: ThermalThrottleState,
+    pub source: ThermalSource,
+    pub source_temperature: DeciCelsius,
+    /// The target's compiled-in limit: both the default and the
+    /// recommended maximum. The firmware does not clamp to it.
+    pub target_limit: DeciCelsius,
+    pub active_limit: DeciCelsius,
+}
+
+const PA_THERMAL_STATUS_LEN: usize = 8;
+
+pub fn decode_pa_thermal_status(payload: &[u8]) -> Result<PaThermalStatus> {
+    if payload.len() < PA_THERMAL_STATUS_LEN {
+        bail!(
+            "PA_THERMAL_STATUS payload too short. expected: {PA_THERMAL_STATUS_LEN}, actual: {}",
+            payload.len()
+        );
+    }
+    Ok(PaThermalStatus {
+        state: ThermalThrottleState::from(payload[0]),
+        source: ThermalSource::from(payload[1]),
+        source_temperature: DeciCelsius::from_le_bytes(payload[2], payload[3]),
+        target_limit: DeciCelsius::from_le_bytes(payload[4], payload[5]),
+        active_limit: DeciCelsius::from_le_bytes(payload[6], payload[7]),
+    })
+}
+
+pub fn encode_set_pa_thermal_config(limit: DeciCelsius) -> Vec<u8> {
+    limit.0.to_le_bytes().to_vec()
 }
 
 // Every field of the MSP_VTX_CONFIG reply is decoded to document the wire layout,
@@ -723,4 +833,52 @@ pub fn encode_pa_calibration(entry: &PaCalibration) -> Vec<u8> {
         p.push((v >> 8) as u8);
     }
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pa_thermal_status_decodes_signed_temperatures() {
+        let payload = [1, 2, 0x56, 0x03, 0x52, 0x03, 0xF6, 0xFF];
+        let status = decode_pa_thermal_status(&payload).unwrap();
+        assert_eq!(status.state, ThermalThrottleState::Throttling);
+        assert_eq!(status.source, ThermalSource::Mcu);
+        assert_eq!(status.source_temperature, DeciCelsius(854));
+        assert_eq!(status.target_limit, DeciCelsius(850));
+        assert_eq!(status.active_limit, DeciCelsius(-10));
+    }
+
+    #[test]
+    fn pa_thermal_status_keeps_unknown_wire_values() {
+        let payload = [9, 7, 0, 0, 0, 0, 0, 0];
+        let status = decode_pa_thermal_status(&payload).unwrap();
+        assert_eq!(status.state, ThermalThrottleState::Unknown(9));
+        assert_eq!(status.source, ThermalSource::Unknown(7));
+    }
+
+    #[test]
+    fn pa_thermal_status_rejects_short_payload() {
+        assert!(decode_pa_thermal_status(&[0; 7]).is_err());
+    }
+
+    #[test]
+    fn set_pa_thermal_config_is_little_endian_deci_celsius() {
+        assert_eq!(
+            encode_set_pa_thermal_config(DeciCelsius(850)),
+            vec![0x52, 0x03]
+        );
+        assert_eq!(
+            encode_set_pa_thermal_config(DeciCelsius(-10)),
+            vec![0xF6, 0xFF]
+        );
+    }
+
+    #[test]
+    fn deci_celsius_rounds_to_the_nearest_tenth() {
+        assert_eq!(DeciCelsius::from_celsius(85.04), DeciCelsius(850));
+        assert_eq!(DeciCelsius::from_celsius(85.06), DeciCelsius(851));
+        assert_eq!(DeciCelsius::from_celsius(1.0e9), DeciCelsius::MAX);
+    }
 }

@@ -3,6 +3,7 @@ use crate::conn_status::PortState;
 use crate::msp::{self, function, MspLink};
 use crate::power_meter::{PowerMeter, PowerMeterKind};
 use crate::state::{SharedHandles, VtxStatus};
+use crate::thermal_throttle::PaThermalSupport;
 use crate::vtxtable::{VtxSelectionState, VtxTableConfig};
 use anyhow::Result;
 use log::{debug, error};
@@ -121,6 +122,7 @@ pub enum Command {
         level_overrides: Vec<LevelOverride>,
     },
     SetLevelFields(msp::PaCalibration),
+    SetPaThermalLimit(msp::DeciCelsius),
 }
 
 pub fn spawn(
@@ -204,6 +206,7 @@ pub fn spawn(
                                 vtx_state.last_error = None;
                                 vtx_state.status = None;
                                 vtx_state.last_seen_at = None;
+                                vtx_state.pa_thermal = PaThermalSupport::default();
                             }
                             {
                                 let mut osd = shared.osd.lock().unwrap();
@@ -738,6 +741,32 @@ pub fn spawn(
                             error!(target: "vtx", "SetLevelFields requested while disconnected");
                         }
                     }
+
+                    Command::SetPaThermalLimit(limit) => {
+                        if let Some(link) = vtx.link.as_mut() {
+                            let payload = msp::encode_set_pa_thermal_config(limit);
+                            match link.send_v2(function::SET_PA_THERMAL_CONFIG, Some(&payload)) {
+                                Ok(()) => {
+                                    debug!(target: "vtx", "sent PA thermal limit. limit: {limit}");
+                                    // The firmware persists the limit with the
+                                    // power table's deferred EEPROM write, whose
+                                    // dirty flag only the layout reports; once it
+                                    // is seen set, the poll-while-dirty loop
+                                    // follows it until the write lands.
+                                    if let Err(e) =
+                                        link.send_v2(function::VTX_POWER_TABLE_LAYOUT, None)
+                                    {
+                                        error!(target: "vtx", "failed to request power table layout after setting PA thermal limit. error: {e}");
+                                    }
+                                }
+                                Err(e) => {
+                                    error!(target: "vtx", "failed to send PA thermal limit. limit: {limit}, error: {e}")
+                                }
+                            }
+                        } else {
+                            error!(target: "vtx", "SetPaThermalLimit requested while disconnected. limit: {limit}");
+                        }
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -759,11 +788,23 @@ pub fn spawn(
                 ctx.request_repaint();
             }
 
+            let vtx_responding = vtx.is_responding();
             if let Some(link) = vtx.link.as_mut() {
                 if last_status_query.elapsed() >= VTX_STATUS_QUERY_INTERVAL && link.can_send_now() {
                     last_status_query = Instant::now();
                     if let Err(e) = link.send_v2(function::PACALIBRATION, None) {
                         error!(target: "vtx", "failed to send status query: {e}");
+                    }
+                    let mut vtx_state = shared.vtx.lock().unwrap();
+                    // Only a VTX that answers other queries can show, by
+                    // ignoring these, that its firmware has no throttle.
+                    if vtx_responding && vtx_state.pa_thermal.should_poll() {
+                        match link.send_v2(function::PA_THERMAL_STATUS, None) {
+                            Ok(()) => vtx_state.pa_thermal.record_query_sent(),
+                            Err(e) => {
+                                error!(target: "vtx", "failed to send PA thermal status query: {e}")
+                            }
+                        }
                     }
                 }
                 // While the firmware last told us its EEPROM write is still
@@ -958,6 +999,21 @@ pub fn spawn(
                                 }
                                 Err(e) => {
                                     error!(target: "vtx", "failed to decode VTX_POWER_TABLE_LAYOUT reply: {e}")
+                                }
+                            }
+                        } else if frame.function == function::PA_THERMAL_STATUS {
+                            match msp::decode_pa_thermal_status(&frame.payload) {
+                                Ok(status) => {
+                                    let mut vtx_state = shared.vtx.lock().unwrap();
+                                    if vtx_state.pa_thermal.status() != Some(&status) {
+                                        debug!(target: "vtx", "PA thermal status. state: {:?}, source: {:?}, temperature: {}, target limit: {}, active limit: {}",
+                                            status.state, status.source, status.source_temperature, status.target_limit, status.active_limit);
+                                    }
+                                    vtx_state.pa_thermal.record_thermal_status(status);
+                                    ctx.request_repaint();
+                                }
+                                Err(e) => {
+                                    error!(target: "vtx", "failed to decode PA_THERMAL_STATUS reply. error: {e}, payload: {:02X?}", frame.payload)
                                 }
                             }
                         }
@@ -1226,6 +1282,8 @@ fn open_vtx_link(
     last_displayport_keepalive: &mut Instant,
 ) -> Result<MspLink> {
     let mut link = MspLink::open(port, 115200)?;
+    // A reopened port may be talking to a VTX that has since been reflashed.
+    shared.vtx.lock().unwrap().pa_thermal = PaThermalSupport::default();
     let payload = calibration_engine::safe_state_payload(
         &vtx_table.lock().unwrap(),
         &vtx_selection.lock().unwrap(),

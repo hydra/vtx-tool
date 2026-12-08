@@ -1,6 +1,7 @@
 use crate::conn_status::PortState;
 use crate::msp;
 use crate::power_meter::PowerMeterKind;
+use crate::thermal_throttle::PaThermalSupport;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -61,6 +62,7 @@ pub struct VtxState {
     pub config: Option<msp::VtxConfig>,
     pub pa_table: Vec<msp::PaCalibration>,
     pub power_table_layout: Option<msp::PowerTableLayout>,
+    pub pa_thermal: PaThermalSupport,
     pub pa_temp_history: VecDeque<(f64, f32)>,
     pub mcu_temp_history: VecDeque<(f64, f32)>,
     pub vbias_mv_history: VecDeque<(f64, u16)>,
@@ -78,6 +80,7 @@ impl Default for VtxState {
             config: None,
             pa_table: Vec::new(),
             power_table_layout: None,
+            pa_thermal: PaThermalSupport::default(),
             pa_temp_history: VecDeque::new(),
             mcu_temp_history: VecDeque::new(),
             vbias_mv_history: VecDeque::new(),

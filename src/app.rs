@@ -4,6 +4,7 @@ use crate::logging;
 use crate::logging::SharedLogs;
 use crate::pages;
 use crate::pages::calibration::CalibrationPageState;
+use crate::pages::thermal_throttle::ThermalThrottlePageState;
 use crate::pages::vtx_table::VtxTablePageState;
 use crate::power_meter::PowerMeterKind;
 use crate::settings::AppSettings;
@@ -51,6 +52,7 @@ pub enum Page {
     Home,
     VtxTable,
     Calibration,
+    ThermalThrottle,
 }
 
 impl Page {
@@ -59,6 +61,7 @@ impl Page {
             Page::Home => "Home",
             Page::VtxTable => "VTX Table",
             Page::Calibration => "Calibration",
+            Page::ThermalThrottle => "Thermal Throttle",
         }
     }
 }
@@ -70,6 +73,7 @@ struct TabViewer<'a> {
     cmd_tx: &'a Sender<Command>,
     vtx_table_page: &'a mut VtxTablePageState,
     calibration_page: &'a mut CalibrationPageState,
+    thermal_throttle_page: &'a mut ThermalThrottlePageState,
 }
 
 impl egui_dock::TabViewer for TabViewer<'_> {
@@ -100,6 +104,12 @@ impl egui_dock::TabViewer for TabViewer<'_> {
                 self.cmd_tx,
                 self.calibration_page,
             ),
+            Page::ThermalThrottle => pages::thermal_throttle::show(
+                ui,
+                self.shared,
+                self.cmd_tx,
+                self.thermal_throttle_page,
+            ),
         }
     }
 }
@@ -114,6 +124,7 @@ pub struct App {
     dock_state: DockState<Page>,
     vtx_table_page: VtxTablePageState,
     calibration_page: CalibrationPageState,
+    thermal_throttle_page: ThermalThrottlePageState,
     connection_panel: ConnectionPanel,
 }
 
@@ -144,6 +155,7 @@ impl App {
                 ..VtxTablePageState::default()
             },
             calibration_page,
+            thermal_throttle_page: ThermalThrottlePageState::default(),
             connection_panel: ConnectionPanel::new(
                 initial_settings.vtx_port,
                 initial_settings.meter_port,
@@ -248,6 +260,9 @@ impl eframe::App for App {
                     }
                     if ui.add_sized([ui.available_width(), 0.0], egui::Button::new("Calibration")).clicked() {
                         self.open_page(Page::Calibration);
+                    }
+                    if ui.add_sized([ui.available_width(), 0.0], egui::Button::new("Thermal Throttle")).clicked() {
+                        self.open_page(Page::ThermalThrottle);
                     }
                 });
 
@@ -361,9 +376,9 @@ impl eframe::App for App {
 
                 ui.separator();
                 egui::CollapsingHeader::new("VTX Status").default_open(true).show_unindented(ui, |ui| {
-                    let (vtx_status, vtx_last_seen_at) = {
+                    let (vtx_status, vtx_last_seen_at, pa_thermal) = {
                         let vtx = self.shared.vtx.lock().unwrap();
-                        (vtx.status.clone(), vtx.last_seen_at.clone())
+                        (vtx.status.clone(), vtx.last_seen_at.clone(), vtx.pa_thermal)
                     };
                     match vtx_status {
                         Some(status) => {
@@ -435,6 +450,8 @@ impl eframe::App for App {
                                 ui.label(status.ntc_raw.map(|raw| raw.to_string()).unwrap_or_else(|| "—".to_string()));
                                 ui.end_row();
 
+                                pages::thermal_throttle::show_status_rows(ui, &pa_thermal, status.session_active);
+
                                 grid_label(ui, "Last seen");
                                 ui.label(vtx_last_seen_at.as_deref().unwrap_or("—"));
                                 ui.end_row();
@@ -495,6 +512,7 @@ impl eframe::App for App {
                 cmd_tx: &self.cmd_tx,
                 vtx_table_page: &mut self.vtx_table_page,
                 calibration_page: &mut self.calibration_page,
+                thermal_throttle_page: &mut self.thermal_throttle_page,
             };
             DockArea::new(&mut self.dock_state).show_inside(ui, &mut viewer);
         });

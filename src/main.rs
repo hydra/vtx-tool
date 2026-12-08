@@ -9,6 +9,7 @@ mod power_meter;
 mod settings;
 mod state;
 mod theme;
+mod thermal_throttle;
 mod vtxtable;
 mod worker;
 
