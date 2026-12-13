@@ -10,15 +10,73 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 const MAX_CHANNELS_PER_BAND: usize = 8;
+const BUNDLED_VTX_TABLES_DIR: &str = "assets/vtx_tables";
 
 #[derive(Default)]
 pub struct VtxTablePageState {
     pub file_path: String,
     pub cli_text: String,
     pub last_error: Option<String>,
-    pub confirm_overwrite: bool,
     pub removed_bands: Vec<VtxBand>,
     pub removed_power_levels: Vec<VtxPowerLevel>,
+}
+
+fn vtx_table_file_dialog(current_file_path: &str) -> rfd::FileDialog {
+    let current_file = Path::new(current_file_path);
+    let directory = current_file
+        .parent()
+        .filter(|dir| dir.is_dir())
+        .unwrap_or(Path::new(BUNDLED_VTX_TABLES_DIR));
+    let dialog = rfd::FileDialog::new()
+        .add_filter("VTX table", &["json"])
+        .set_directory(std::path::absolute(directory).unwrap_or(directory.to_path_buf()));
+    match current_file.file_name() {
+        Some(name) => dialog.set_file_name(name.to_string_lossy()),
+        None => dialog,
+    }
+}
+
+fn remember_table_file(page: &mut VtxTablePageState, path: &Path) {
+    page.file_path = path.display().to_string();
+    let file_path = page.file_path.clone();
+    AppSettings::update(|settings| settings.vtx_table_path = file_path);
+}
+
+/// Returns whether the table was replaced.
+fn load_table_from_chosen_file(
+    vtx_table: &Arc<Mutex<VtxTableConfig>>,
+    page: &mut VtxTablePageState,
+) -> bool {
+    let Some(path) = vtx_table_file_dialog(&page.file_path).pick_file() else {
+        return false;
+    };
+    match VtxTableConfig::load_from_file(&path) {
+        Ok(loaded) => {
+            *vtx_table.lock().unwrap() = loaded;
+            page.last_error = None;
+            page.removed_bands.clear();
+            page.removed_power_levels.clear();
+            remember_table_file(page, &path);
+            true
+        }
+        Err(e) => {
+            page.last_error = Some(format!("load failed: {e}"));
+            false
+        }
+    }
+}
+
+fn save_table_to_chosen_file(table: &VtxTableConfig, page: &mut VtxTablePageState) {
+    let Some(path) = vtx_table_file_dialog(&page.file_path).save_file() else {
+        return;
+    };
+    match table.save_to_file(&path) {
+        Ok(()) => {
+            page.last_error = None;
+            remember_table_file(page, &path);
+        }
+        Err(e) => page.last_error = Some(format!("save failed: {e}")),
+    }
 }
 
 fn resize_bands(cfg: &mut VtxTableConfig, target: usize, removed: &mut Vec<VtxBand>) {
@@ -75,8 +133,6 @@ pub fn show(
     cmd_tx: &Sender<Command>,
     page: &mut VtxTablePageState,
 ) {
-    let mut cfg = vtx_table.lock().unwrap();
-
     ui.heading("VTX Table");
 
     {
@@ -115,38 +171,18 @@ pub fn show(
 
     ui.group(|ui| {
         ui.horizontal(|ui| {
-            ui.label("File:");
-            ui.text_edit_singleline(&mut page.file_path);
-            if ui.button("Load").clicked() {
-                match VtxTableConfig::load_from_file(Path::new(&page.file_path)) {
-                    Ok(loaded) => {
-                        *cfg = loaded;
-                        page.last_error = None;
-                        page.removed_bands.clear();
-                        page.removed_power_levels.clear();
-                        modified = true;
-                        let mut settings = AppSettings::load();
-                        settings.vtx_table_path = page.file_path.clone();
-                        let _ = settings.save();
-                    }
-                    Err(e) => page.last_error = Some(format!("load failed: {e}")),
-                }
+            if ui.button("Load…").clicked() {
+                modified |= load_table_from_chosen_file(vtx_table, page);
             }
-            if ui.button("Save").clicked() {
-                if Path::new(&page.file_path).exists() {
-                    page.confirm_overwrite = true;
-                } else {
-                    match cfg.save_to_file(Path::new(&page.file_path)) {
-                        Ok(()) => {
-                            page.last_error = None;
-                            let mut settings = AppSettings::load();
-                            settings.vtx_table_path = page.file_path.clone();
-                            let _ = settings.save();
-                        }
-                        Err(e) => page.last_error = Some(format!("save failed: {e}")),
-                    }
-                }
+            if ui.button("Save…").clicked() {
+                let table = vtx_table.lock().unwrap().clone();
+                save_table_to_chosen_file(&table, page);
             }
+            ui.label(if page.file_path.is_empty() {
+                "(no file)"
+            } else {
+                &page.file_path
+            });
         });
 
         ui.collapsing("Import from Betaflight CLI", |ui| {
@@ -155,7 +191,7 @@ pub fn show(
             if ui.button("Import").clicked() {
                 match VtxTableConfig::parse_betaflight_cli(&page.cli_text) {
                     Ok(parsed) => {
-                        *cfg = parsed;
+                        *vtx_table.lock().unwrap() = parsed;
                         page.last_error = None;
                         page.removed_bands.clear();
                         page.removed_power_levels.clear();
@@ -171,47 +207,7 @@ pub fn show(
         }
     });
 
-    if page.confirm_overwrite {
-        let mut open = true;
-        let mut confirmed = false;
-        let mut cancelled = false;
-        egui::Window::new("Overwrite existing file?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .open(&mut open)
-            .show(ui.ctx(), |ui| {
-                ui.label(format!(
-                    "'{}' already exists. Overwrite it?",
-                    page.file_path
-                ));
-                ui.horizontal(|ui| {
-                    if ui.button("Overwrite").clicked() {
-                        confirmed = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancelled = true;
-                    }
-                });
-            });
-        if !open {
-            cancelled = true;
-        }
-        if confirmed {
-            page.confirm_overwrite = false;
-            match cfg.save_to_file(Path::new(&page.file_path)) {
-                Ok(()) => {
-                    page.last_error = None;
-                    let mut settings = AppSettings::load();
-                    settings.vtx_table_path = page.file_path.clone();
-                    let _ = settings.save();
-                }
-                Err(e) => page.last_error = Some(format!("save failed: {e}")),
-            }
-        } else if cancelled {
-            page.confirm_overwrite = false;
-        }
-    }
+    let mut cfg = vtx_table.lock().unwrap();
 
     ui.separator();
 
