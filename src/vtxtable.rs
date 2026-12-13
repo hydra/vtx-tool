@@ -106,6 +106,58 @@ impl VtxTableConfig {
 
         Ok(cfg)
     }
+
+    /// The commands, in the order Betaflight needs them: a band or power values are rejected
+    /// unless the band count, channel count or power level count set earlier allows them.
+    pub fn to_betaflight_cli(&self) -> String {
+        let channels = self.channels as usize;
+        let mut lines = vec![
+            format!("vtxtable bands {}", self.bands.len()),
+            format!("vtxtable channels {channels}"),
+        ];
+        for band in &self.bands {
+            let frequencies: Vec<String> = band
+                .freqs_mhz
+                .iter()
+                .take(channels)
+                .map(|freq| freq.to_string())
+                .collect();
+            lines.push(format!(
+                "vtxtable band {} {} {} {} {}",
+                band.index,
+                betaflight_cli_token(&band.name),
+                band.letter,
+                if band.is_factory { "FACTORY" } else { "CUSTOM" },
+                frequencies.join(" "),
+            ));
+        }
+        let values: Vec<String> = self
+            .power_levels
+            .iter()
+            .map(|level| level.m_w.to_string())
+            .collect();
+        let labels: Vec<String> = self
+            .power_levels
+            .iter()
+            .map(|level| betaflight_cli_token(&level.label))
+            .collect();
+        lines.push(format!("vtxtable powerlevels {}", self.power_levels.len()));
+        lines.push(format!("vtxtable powervalues {}", values.join(" ")));
+        lines.push(format!("vtxtable powerlabels {}", labels.join(" ")));
+        lines.push("save".to_string());
+        lines.join("\n")
+    }
+}
+
+/// Betaflight splits CLI arguments on spaces, so a space inside a name, or an empty name, would
+/// shift every argument after it.
+fn betaflight_cli_token(text: &str) -> String {
+    let token: String = text.split_whitespace().collect::<Vec<_>>().join("_");
+    if token.is_empty() {
+        "-".to_string()
+    } else {
+        token
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -233,6 +285,36 @@ mod tests {
         assert_eq!(table.bands[4].freqs_mhz[7], 5917);
         let power_mw: Vec<u16> = table.power_levels.iter().map(|p| p.m_w).collect();
         assert_eq!(power_mw, [25, 100, 400, 800]);
+    }
+
+    #[test]
+    fn betaflight_cli_export_lists_commands_in_the_order_betaflight_accepts_them() {
+        let mut table = table_with_one_band_and_two_levels();
+        table.channels = 4;
+        table.power_levels[1].label = String::new();
+        assert_eq!(
+            table.to_betaflight_cli(),
+            "vtxtable bands 1\n\
+             vtxtable channels 4\n\
+             vtxtable band 1 BOSCAM_A A FACTORY 5865 5845 5825 5805\n\
+             vtxtable powerlevels 2\n\
+             vtxtable powervalues 25 100\n\
+             vtxtable powerlabels 25 -\n\
+             save"
+        );
+    }
+
+    #[test]
+    fn betaflight_cli_export_imports_back_to_the_same_table() {
+        let table = VtxTableConfig::load_from_file(Path::new(
+            "assets/vtx_tables/ardupilot 20261023-1013.json",
+        ))
+        .unwrap();
+        let imported = VtxTableConfig::parse_betaflight_cli(&table.to_betaflight_cli()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&imported).unwrap(),
+            serde_json::to_value(&table).unwrap()
+        );
     }
 
     #[test]

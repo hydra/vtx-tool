@@ -185,21 +185,44 @@ pub fn show(
             });
         });
 
-        ui.collapsing("Import from Betaflight CLI", |ui| {
-            ui.label("Paste 'vtxtable ...' lines (e.g. from Betaflight's CLI 'diff' output):");
+        ui.collapsing("Import/export Betaflight CLI commands", |ui| {
+            ui.label(
+                "Import: paste 'vtxtable ...' lines (e.g. from Betaflight's CLI 'diff' output) \
+                 and press Import.\nExport: press Export, then copy the commands into \
+                 Betaflight's CLI.",
+            );
             ui.add(egui::TextEdit::multiline(&mut page.cli_text).desired_rows(6));
-            if ui.button("Import").clicked() {
-                match VtxTableConfig::parse_betaflight_cli(&page.cli_text) {
-                    Ok(parsed) => {
-                        *vtx_table.lock().unwrap() = parsed;
-                        page.last_error = None;
-                        page.removed_bands.clear();
-                        page.removed_power_levels.clear();
-                        modified = true;
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Import")
+                    .on_hover_text("Replace the table below with the pasted 'vtxtable' lines.")
+                    .clicked()
+                {
+                    match VtxTableConfig::parse_betaflight_cli(&page.cli_text) {
+                        Ok(parsed) => {
+                            *vtx_table.lock().unwrap() = parsed;
+                            page.last_error = None;
+                            page.removed_bands.clear();
+                            page.removed_power_levels.clear();
+                            modified = true;
+                        }
+                        Err(e) => page.last_error = Some(format!("import failed: {e}")),
                     }
-                    Err(e) => page.last_error = Some(format!("import failed: {e}")),
                 }
-            }
+                if ui
+                    .button("Export")
+                    .on_hover_text(
+                        "Replace the text above with the Betaflight CLI commands that set up \
+                         the table below, followed by 'save'. Betaflight accepts at most 8 \
+                         bands and 8 power levels, and shortens band names to 8 characters \
+                         and power labels to 3.",
+                    )
+                    .clicked()
+                {
+                    page.cli_text = vtx_table.lock().unwrap().to_betaflight_cli();
+                    page.last_error = None;
+                }
+            });
         });
 
         if let Some(err) = &page.last_error {
