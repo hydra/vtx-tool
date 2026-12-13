@@ -1,0 +1,17 @@
+{
+  "channels": 8,
+  "bands": [
+    { "index": 1, "name": "BAND_A",  "letter": "A", "is_factory": false, "channel_count": 8, "freqs_mhz": [5865, 5845, 5825, 5805, 5785, 5765, 5745, 5725] },
+    { "index": 2, "name": "BAND_B",  "letter": "B", "is_factory": false, "channel_count": 8, "freqs_mhz": [5733, 5752, 5771, 5790, 5809, 5828, 5847, 5866] },
+    { "index": 3, "name": "BAND_E",  "letter": "E", "is_factory": false, "channel_count": 8, "freqs_mhz": [5705, 5685, 5665, 5645, 5885, 5905, 5925, 5945] },
+    { "index": 4, "name": "AIRWAVE", "letter": "F", "is_factory": false, "channel_count": 8, "freqs_mhz": [5740, 5760, 5780, 5800, 5820, 5840, 5860, 5880] },
+    { "index": 5, "name": "RACE",    "letter": "R", "is_factory": false, "channel_count": 8, "freqs_mhz": [5658, 5695, 5732, 5769, 5806, 5843, 5880, 5917] },
+    { "index": 6, "name": "LO_RACE", "letter": "L", "is_factory": false, "channel_count": 8, "freqs_mhz": [5362, 5399, 5436, 5473, 5510, 5547, 5584, 5621] }
+  ],
+  "power_levels": [
+    { "index": 1, "m_w": 25,  "label": "25" },
+    { "index": 2, "m_w": 100, "label": "100" },
+    { "index": 3, "m_w": 400, "label": "400" },
+    { "index": 4, "m_w": 800, "label": "800" }
+  ]
+}
