@@ -4,7 +4,7 @@ use crate::msp::{self, function, MspLink};
 use crate::power_meter::{PowerMeter, PowerMeterKind};
 use crate::state::{SharedHandles, VtxStatus};
 use crate::thermal_throttle::PaThermalSupport;
-use crate::vtxtable::{VtxSelectionState, VtxTableConfig};
+use crate::vtxtable::{FcVtxTableSupport, VtxSelectionState, VtxTableConfig};
 use anyhow::Result;
 use log::{debug, error};
 use std::collections::VecDeque;
@@ -320,11 +320,12 @@ pub fn spawn(
                         meter_schedule.pending_frequency_mhz =
                             Some(selected_vtx_frequency_mhz(&vtx_table, &vtx_selection));
                         if let Some(link) = vtx.link.as_mut() {
+                            let support = shared.table_sync.lock().unwrap().fc_vtx_table_support();
                             let table = vtx_table.lock().unwrap();
                             let payload = vtx_selection
                                 .lock()
                                 .unwrap()
-                                .encode_vtx_config_response(&table);
+                                .encode_vtx_config_response(&table, support);
                             drop(table);
                             match link.send_v1(function::VTX_CONFIG as u8, &payload) {
                                 Ok(()) => debug!(target: "vtx", "pushed VTX_CONFIG (Save)"),
@@ -873,15 +874,20 @@ pub fn spawn(
                             let table = vtx_table.lock().unwrap();
                             let table_empty =
                                 table.bands.is_empty() || table.power_levels.is_empty();
-                            let ready = shared.table_sync.lock().unwrap().ready;
-                            if table_empty || !ready {
-                                debug!(target: "vtx", "VTX_CONFIG query received but not replying (table_empty={table_empty}, ready={ready})");
+                            let (ready, support) = {
+                                let sync = shared.table_sync.lock().unwrap();
+                                (sync.ready, sync.fc_vtx_table_support())
+                            };
+                            let advertised_table_empty =
+                                support == FcVtxTableSupport::Supported && table_empty;
+                            if advertised_table_empty || !ready {
+                                debug!(target: "vtx", "VTX_CONFIG query received but not replying (advertised_table_empty={advertised_table_empty}, ready={ready})");
                                 drop(table);
                             } else {
                                 let response = vtx_selection
                                     .lock()
                                     .unwrap()
-                                    .encode_vtx_config_response(&table);
+                                    .encode_vtx_config_response(&table, support);
                                 drop(table);
                                 match link.send_v1(function::VTX_CONFIG as u8, &response) {
                                     Ok(()) => {
@@ -1016,6 +1022,17 @@ pub fn spawn(
                                     error!(target: "vtx", "failed to decode PA_THERMAL_STATUS reply. error: {e}, payload: {:02X?}", frame.payload)
                                 }
                             }
+                        } else if [
+                            function::SET_VTX_CONFIG,
+                            function::SET_VTXTABLE_POWERLEVEL,
+                            function::SET_VTXTABLE_BAND,
+                            function::EEPROM_WRITE,
+                        ]
+                        .contains(&frame.function)
+                        {
+                            // The tool doesn't store the VTX's table, but seeing the VTX push it
+                            // shows how the VTX reacted to the table state the tool reported.
+                            debug!(target: "vtx", "VTX wrote to the FC (not applied), function={}, payload: {:02X?}", frame.function, frame.payload);
                         }
                     }
                     Ok(None) => {}
@@ -1284,9 +1301,11 @@ fn open_vtx_link(
     let mut link = MspLink::open(port, 115200)?;
     // A reopened port may be talking to a VTX that has since been reflashed.
     shared.vtx.lock().unwrap().pa_thermal = PaThermalSupport::default();
+    let support = shared.table_sync.lock().unwrap().fc_vtx_table_support();
     let payload = calibration_engine::safe_state_payload(
         &vtx_table.lock().unwrap(),
         &vtx_selection.lock().unwrap(),
+        support,
     );
     match link.send_v1(function::VTX_CONFIG as u8, &payload) {
         Ok(()) => debug!(target: "vtx", "pushed pitmode-safe VTX_CONFIG on link open"),

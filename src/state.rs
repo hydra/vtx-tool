@@ -2,6 +2,7 @@ use crate::conn_status::PortState;
 use crate::msp;
 use crate::power_meter::PowerMeterKind;
 use crate::thermal_throttle::PaThermalSupport;
+use crate::vtxtable::FcVtxTableSupport;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -106,10 +107,30 @@ impl Default for OsdState {
     }
 }
 
-#[derive(Default)]
 pub struct VtxTableSyncState {
+    pub enabled: bool,
     pub ready: bool,
     pub synchronized: bool,
+}
+
+impl Default for VtxTableSyncState {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ready: false,
+            synchronized: false,
+        }
+    }
+}
+
+impl VtxTableSyncState {
+    pub fn fc_vtx_table_support(&self) -> FcVtxTableSupport {
+        if self.enabled {
+            FcVtxTableSupport::Supported
+        } else {
+            FcVtxTableSupport::Unsupported
+        }
+    }
 }
 
 /// Shared application state, split by hardware/feature domain so each mutex

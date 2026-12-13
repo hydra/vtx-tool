@@ -1,6 +1,6 @@
 use crate::msp::{self, function, MspCommandKind, MspLink};
 use crate::power_meter::{nearest_band, FrequencyCapability};
-use crate::vtxtable::{VtxSelectionState, VtxTableConfig};
+use crate::vtxtable::{FcVtxTableSupport, VtxSelectionState, VtxTableConfig};
 use log::debug;
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -2142,10 +2142,14 @@ fn interpolate(target_mw: f32, below: (f32, u16), above: (f32, u16)) -> u16 {
     (d0 + t * (d1 - d0)).round().clamp(0.0, 65535.0) as u16
 }
 
-pub fn safe_state_payload(table: &VtxTableConfig, selection: &VtxSelectionState) -> Vec<u8> {
+pub fn safe_state_payload(
+    table: &VtxTableConfig,
+    selection: &VtxSelectionState,
+    support: FcVtxTableSupport,
+) -> Vec<u8> {
     let mut sel = *selection;
     sel.pitmode = true;
-    sel.encode_vtx_config_response(table)
+    sel.encode_vtx_config_response(table, support)
 }
 
 #[cfg(test)]

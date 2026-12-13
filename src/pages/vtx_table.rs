@@ -82,6 +82,20 @@ pub fn show(
     {
         let mut sync = shared.table_sync.lock().unwrap();
         ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut sync.enabled, "Enabled")
+                .on_hover_text(
+                    "Unticked, the tool acts as an FC without VTX table support (e.g. ArduPilot): \
+                     it tells the VTX it has no table, and only uses the table below for the \
+                     Frequency panel's band, channel and power choices. Load the FC's built-in \
+                     table (e.g. 'ardupilot ....json') to send what that FC would send.",
+                )
+                .changed()
+            {
+                sync.synchronized = false;
+                let enabled = sync.enabled;
+                AppSettings::update(|settings| settings.vtx_table_enabled = enabled);
+            }
             ui.checkbox(&mut sync.ready, "Ready");
             ui.separator();
             ui.label("Synchronized:");

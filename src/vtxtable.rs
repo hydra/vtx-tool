@@ -146,7 +146,11 @@ impl VtxSelectionState {
             .unwrap_or(self.selected_freq_mhz)
     }
 
-    pub fn encode_vtx_config_response(&self, table: &VtxTableConfig) -> Vec<u8> {
+    pub fn encode_vtx_config_response(
+        &self,
+        table: &VtxTableConfig,
+        support: FcVtxTableSupport,
+    ) -> Vec<u8> {
         let freq = self.frequency_mhz(table);
         let mut p = vec![0u8; 15];
         p[0] = 5;
@@ -160,10 +164,94 @@ impl VtxSelectionState {
         p[8] = 0;
         p[9] = 0;
         p[10] = 0;
-        p[11] = 1;
-        p[12] = table.bands.len() as u8;
-        p[13] = table.channels;
-        p[14] = table.power_levels.len() as u8;
+        if support == FcVtxTableSupport::Supported {
+            p[11] = 1;
+            p[12] = table.bands.len() as u8;
+            p[13] = table.channels;
+            p[14] = table.power_levels.len() as u8;
+        }
         p
+    }
+}
+
+/// Whether the tool, acting as the FC, tells the VTX it has a VTX table. Betaflight always does;
+/// ArduPilot never does, and reports zero bands, channels and power levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FcVtxTableSupport {
+    Supported,
+    Unsupported,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table_with_one_band_and_two_levels() -> VtxTableConfig {
+        VtxTableConfig {
+            channels: 8,
+            bands: vec![VtxBand {
+                index: 1,
+                name: "BOSCAM A".to_string(),
+                letter: 'A',
+                is_factory: true,
+                channel_count: 8,
+                freqs_mhz: [5865, 5845, 5825, 5805, 5785, 5765, 5745, 5725],
+            }],
+            power_levels: vec![
+                VtxPowerLevel {
+                    index: 1,
+                    m_w: 25,
+                    label: "25".to_string(),
+                },
+                VtxPowerLevel {
+                    index: 2,
+                    m_w: 100,
+                    label: "100".to_string(),
+                },
+            ],
+        }
+    }
+
+    fn selection_a2_power_2() -> VtxSelectionState {
+        VtxSelectionState {
+            selected_band: 1,
+            selected_channel: 2,
+            selected_power: 2,
+            selected_freq_mhz: 0,
+            pitmode: false,
+        }
+    }
+
+    #[test]
+    fn ardupilot_table_loads_with_ardupilots_band_order_and_msp_power_levels() {
+        let table = VtxTableConfig::load_from_file(Path::new(
+            "assets/vtx_tables/ardupilot 20261023-1013.json",
+        ))
+        .unwrap();
+        let letters: String = table.bands.iter().map(|b| b.letter).collect();
+        assert_eq!(letters, "ABEFRL");
+        assert_eq!(table.bands[4].freqs_mhz[7], 5917);
+        let power_mw: Vec<u16> = table.power_levels.iter().map(|p| p.m_w).collect();
+        assert_eq!(power_mw, [25, 100, 400, 800]);
+    }
+
+    #[test]
+    fn supported_table_reports_table_and_counts() {
+        let payload = selection_a2_power_2().encode_vtx_config_response(
+            &table_with_one_band_and_two_levels(),
+            FcVtxTableSupport::Supported,
+        );
+        assert_eq!(payload[11..15], [1, 1, 8, 2]);
+    }
+
+    #[test]
+    fn unsupported_table_reports_no_table_but_keeps_band_channel_frequency_and_power() {
+        let payload = selection_a2_power_2().encode_vtx_config_response(
+            &table_with_one_band_and_two_levels(),
+            FcVtxTableSupport::Unsupported,
+        );
+        assert_eq!(payload[1..4], [1, 2, 2]);
+        assert_eq!(u16::from_le_bytes([payload[5], payload[6]]), 5845);
+        assert_eq!(payload[11..15], [0, 0, 0, 0]);
     }
 }

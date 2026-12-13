@@ -12,6 +12,10 @@ fn default_external_attenuation_db() -> f32 {
     30.0
 }
 
+fn default_vtx_table_enabled() -> bool {
+    true
+}
+
 fn default_warm_up_max_secs() -> u32 {
     calibration_engine::WARM_UP_MAX_DURATION_DEFAULT_SECS
 }
@@ -28,6 +32,8 @@ pub struct AppSettings {
     pub external_attenuation_db: f32,
     #[serde(default)]
     pub vtx_table_path: String,
+    #[serde(default = "default_vtx_table_enabled")]
+    pub vtx_table_enabled: bool,
     #[serde(default = "default_warm_up_max_secs")]
     pub warm_up_max_secs: u32,
     #[serde(default)]
@@ -44,6 +50,7 @@ impl Default for AppSettings {
             meter_kind: PowerMeterKind::default(),
             external_attenuation_db: default_external_attenuation_db(),
             vtx_table_path: String::new(),
+            vtx_table_enabled: default_vtx_table_enabled(),
             warm_up_max_secs: default_warm_up_max_secs(),
             theme: ThemeChoice::default(),
             power_plot_scale: PowerPlotScale::default(),

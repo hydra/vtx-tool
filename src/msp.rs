@@ -6,6 +6,8 @@ use std::time::{Duration, Instant};
 #[allow(dead_code)]
 pub mod function {
     pub const VTX_CONFIG: u16 = 88;
+    pub const SET_VTX_CONFIG: u16 = 89;
+    pub const EEPROM_WRITE: u16 = 250;
     // Unused function codes are kept so this module remains the complete MSP reference.
     pub const VTXTABLE_POWERLEVEL: u16 = 138;
     pub const SET_VTXTABLE_POWERLEVEL: u16 = 228;

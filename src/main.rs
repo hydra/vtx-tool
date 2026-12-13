@@ -123,7 +123,11 @@ fn main() -> eframe::Result<()> {
                 Err(_) => (VtxTableConfig::default(), false),
             }
         };
-    shared.table_sync.lock().unwrap().ready = vtx_table_ready_at_startup;
+    {
+        let mut table_sync = shared.table_sync.lock().unwrap();
+        table_sync.enabled = initial_settings.vtx_table_enabled;
+        table_sync.ready = vtx_table_ready_at_startup;
+    }
     let vtx_table = Arc::new(Mutex::new(initial_vtx_table));
     let vtx_selection = Arc::new(Mutex::new(VtxSelectionState::default()));
     let sweep: worker::SharedSweep = Arc::new(Mutex::new(None));
